@@ -349,34 +349,23 @@ conda run -n msgx --no-capture-output python -s tools\build_launcher.py
 
 **协作分工。** 开发者按功能提交、测试并提 PR。负责人审查后 Squash 合入 `main`，决定何时发布，合并 PR 不会自动发版。发版前在 PR 中同步源码版本和 CHANGELOG。协作者用公钥构建，用独立测试密钥验收，正式私钥只由发布者保管。
 
-**更新签名密钥。** 仓库随附客户端使用的 Ed25519 公钥，协作者克隆后即可构建。正式签名由发布者在保存配对私钥的机器上执行，需使用项目 Conda 环境中的 OpenSSL 3。更换发布机器时，从离线备份恢复原加密私钥。下方命令默认它位于 `%LOCALAPPDATA%\msgx-release-signing\update-private.pem`。[发布公钥](installer/update-public.pem)
+**更新签名密钥。** 仓库随附客户端使用的 Ed25519 公钥。发布者将配对的加密私钥保存在 `%LOCALAPPDATA%\msgx-release-signing\update-private.pem`，也可以用环境变量 `MSGX_RELEASE_KEY` 指定已有私钥文件。换发布机器时从离线备份恢复原私钥。[发布公钥](installer/update-public.pem)
 
-**每次发布。** 在已审核的 `main` 对应提交、仓库根目录的普通 PowerShell 中操作。先确认项目 Conda 环境已安装 `.[build]`、Node 满足桌面要求，使用已入库的发布公钥。构建成功会产生 EXE、同名 `.blockmap` 和 `latest.yml`。失败时提供失败命令及日志末尾。
+**每次发版只需一条命令。** 发布机先准备 Git for Windows、装有 `.[build]` 和 OpenSSL 3 的项目 Conda 环境，以及满足桌面要求的 Node.js。在已审核的 `main` 对应提交，打开仓库根目录的普通 **Git Bash**，运行下面的命令。
+
+```bash
+bash installer/release.sh
+```
+
+习惯用 PowerShell 时，在同一目录运行 `git -c 'alias.msgx-release=!bash installer/release.sh' msgx-release`，即可由 Git for Windows 调用自带的 Bash。
+
+脚本读取源码版本，选择可用的 Node.js，构建后台和正式安装包。OpenSSL 提示时输入原私钥口令。签名工具核对安装包的大小、SHA-512 和包内公钥，成功后脚本列出 `installer/dist/release/<版本>/` 下要上传的六个附件。若打包已成功、仅签名中断，在同一目录运行 `bash installer/release.sh --sign-only`。报错时提供失败阶段和末尾日志，私钥和口令留在本机。
 
 构建机会校验固定的 [NapCat Windows x64 组件](https://github.com/XingYunStar/NapCatQQ/releases/tag/v4.18.42)，将原始 ZIP 单独输出为 Release 附件。安装器先检查同目录附件或先前校验的组件缓存，缺少时从当前版本的 Release 下载，校验和解压完成才替换旧程序。NapCat 归档附带非商用许可；公开再分发时另核对 NTQQ 组件授权。
 
-```powershell
-conda run -n msgx --no-capture-output python -s installer/build_backend.py
-if ($LASTEXITCODE) { throw '后台构建失败' }
-npm.cmd ci --prefix desktop
-if ($LASTEXITCODE) { throw '桌面依赖安装失败' }
-npm.cmd run build:installer --prefix desktop
-if ($LASTEXITCODE) { throw '安装包构建失败' }
-```
-
-**核对并签名。** 在仓库根目录的普通 PowerShell 中，按当前源码版本选择构建目录。签名工具核对清单、EXE 和包内公钥，成功后生成 `latest.yml.sig`。OpenSSL 会在本机提示输入密钥口令。遇到错误时提供报错文字，私钥和口令由发布者保管。
-
-```powershell
-$key = Join-Path $env:LOCALAPPDATA 'msgx-release-signing/update-private.pem'
-$releaseVersion = conda run -n msgx --no-capture-output python -s -c "import msgx; print(msgx.__version__)"
-if ($LASTEXITCODE) { throw '读取项目版本失败' }
-$releaseDir = Join-Path 'installer/dist/release' $releaseVersion
-conda run -n msgx --no-capture-output node installer/sign-release.mjs $releaseDir $key
-```
-
 **在 GitHub 发布。** 新建稳定 Release，标签对应打包的提交和源码版本。上传 `Setup.exe`、版本化主程序 EXE、同名 `.exe.blockmap`、`latest.yml`、`latest.yml.sig` 以及 `msgx-napcat-v4.18.42-x64.zip` 六个附件。新用户只需下载 `Setup.exe`；离线安装可将入口、主程序和组件 ZIP 放在同一目录。版本化主程序 EXE 仍供已安装客户端验签更新。开发构建不要替换同版本的已发布附件。
 
-本地安装向导验收可在最后一条命令添加 `-- --local-preview`，输出到 `installer/dist/release/<版本>-project-local/`，包名带 `unsigned`，沿用同一安装标识，在线更新关闭。隔离的双版本更新验证见 [安装版与公开更新](.agents/skills/msgx-windows-release/references/windows.md#安装版与公开更新)。
+**本地安装向导验收。** 在仓库根目录的普通 PowerShell 中依次执行 `conda run -n msgx --no-capture-output python -s installer/build_backend.py` 和 `npm.cmd run build:installer --prefix desktop -- --local-preview`。输出在 `installer/dist/release/<版本>-project-local/`，包名带 `unsigned`，沿用同一安装标识，在线更新关闭。隔离的双版本更新验证见 [安装版与公开更新](.agents/skills/msgx-windows-release/references/windows.md#安装版与公开更新)。
 
 ### 文件分工
 
