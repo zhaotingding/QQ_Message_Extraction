@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util'
 import { createRequire } from 'node:module'
 import { execFileSync } from 'node:child_process'
 import signing from './signed-feed.cjs'
-import { withPortableProtocol, componentName, componentHash, sha256 } from './portable-protocol.mjs'
+import { withPortableProtocol, componentName, componentHash, componentUrl, componentBackupTag, sha256 } from './portable-protocol.mjs'
 
 const installer = import.meta.dirname
 const root = path.dirname(installer)
@@ -33,6 +33,7 @@ const version = fs.readFileSync(path.join(root, 'src', 'msgx', '__init__.py'), '
 if (!version) throw new Error('读取消息萃取的源码版本失败。')
 
 let publish = { provider: 'github', owner: 'zhaotingding', repo: 'QQ_Message_Extraction' }
+const releaseRoot = `https://github.com/${publish.owner}/${publish.repo}/releases/download/`
 if (test) {
   const feed = new URL(options['test-feed'])
   if (feed.protocol !== 'http:' || feed.hostname !== '127.0.0.1' || !feed.port ||
@@ -93,8 +94,10 @@ const config = {
   },
 }
 
-const releaseBase = test ? publish.url.replace(/\/?$/, '/') :
-  `https://github.com/${publish.owner}/${publish.repo}/releases/download/v${appVersion}/`
+const releaseBase = test ? publish.url.replace(/\/?$/, '/') : `${releaseRoot}v${appVersion}/`
+// 回环验收用同一台本机服务器模拟两个来源。正式安装器优先取固定版本的上游归档。
+const primaryComponentUrl = test ? `${releaseBase}upstream/${componentName}` : componentUrl
+const backupComponentUrl = test ? `${releaseBase}${componentName}` : `${releaseRoot}${componentBackupTag}/${componentName}`
 const nsis = require('app-builder-lib/out/toolsets/windows')
 const plugins = path.join(await nsis.getNsisPluginsPath(), 'x86-unicode')
 await withPortableProtocol(installer, backend, output, async support => {
@@ -102,7 +105,8 @@ await withPortableProtocol(installer, backend, output, async support => {
   fs.writeFileSync(include, [
     `!addplugindir /x86-unicode "${plugins}"`,
     `!define PROTOCOL_NAME "${componentName}"`, `!define PROTOCOL_HASH "${componentHash}"`,
-    `!define PROTOCOL_URL "${releaseBase}${componentName}"`, `!define PROTOCOL_SUPPORT "${support}"`,
+    `!define PROTOCOL_URL "${primaryComponentUrl}"`, `!define PROTOCOL_BACKUP_URL "${backupComponentUrl}"`,
+    `!define PROTOCOL_SUPPORT "${support}"`,
     `!include "${config.nsis.include}"`,
   ].join('\n'))
   await build({ projectDir: desktop, targets: Platform.WINDOWS.createTarget(['nsis'], Arch.x64),

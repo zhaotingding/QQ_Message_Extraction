@@ -122,17 +122,20 @@ artifacts=$("$node_bin" --input-type=module - "$out" "$version" <<'JS'
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import signing from './installer/signed-feed.cjs';
-import { componentName } from './installer/portable-protocol.mjs';
+import { componentName, componentHash, componentBackupTag, sha256 } from './installer/portable-protocol.mjs';
 const [dir, expected] = process.argv.slice(2);
 const requireApp = createRequire(new URL('./desktop/package.json', import.meta.url));
 const { parseUpdateInfo } = requireApp('electron-updater/out/providers/Provider');
 const info = signing.parseManifest(fs.readFileSync(dir + '/latest.yml', 'utf8'), parseUpdateInfo, false);
 if (info.version !== expected) throw new Error('更新清单版本 ' + info.version + ' 与源码版本 ' + expected + ' 不一致。');
-process.stdout.write(info.files[0].url + ' ' + componentName);
+const backup = dir + '/' + componentName;
+const hasBackup = fs.existsSync(backup);
+if (hasBackup && await sha256(backup) !== componentHash) throw new Error('备用 ZIP 的 SHA-256 不符：' + backup);
+process.stdout.write([info.files[0].url, componentBackupTag, hasBackup ? componentName : ''].join(' '));
 JS
 )
-read -r core component <<< "$artifacts"
-assets=(Setup.exe "$core" "$core.blockmap" latest.yml "$component")
+read -r core backup_tag component <<< "$artifacts"
+assets=(Setup.exe "$core" "$core.blockmap" latest.yml)
 for file in "${assets[@]}"; do
     [[ -s "$out/$file" ]] || fail "构建附件缺失：$out/$file"
 done
@@ -140,4 +143,11 @@ printf '签署本版更新清单，请在终端按提示输入私钥口令…\n'
 "${run[@]}" "$node_win" installer/sign-release.mjs "$out" "$key" ||
     fail '请查看上方签名错误。修正后可用 bash installer/release.sh --sign-only 重试。'
 printf '发布附件目录：%s\n' "$(cygpath -am "$out")"
+printf '程序与更新必传附件（5 个）\n'
 printf '  %s\n' "${assets[@]}" latest.yml.sig
+if [[ -n $component ]]; then
+    printf '可选离线 ZIP（备用下载固定取自 %s Release，同一组件只需上传一次）\n  %s\n' "$backup_tag" "$component"
+fi
+if [[ $mode == --sign-only ]]; then
+    printf '若续签的是只从本仓库下载组件的旧安装包，仍需同时上传配套 ZIP。\n'
+fi

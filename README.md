@@ -359,11 +359,13 @@ bash installer/release.sh
 
 习惯用 PowerShell 时，在同一目录运行 `git -c 'alias.msgx-release=!bash installer/release.sh' msgx-release`，即可由 Git for Windows 调用自带的 Bash。
 
-脚本读取源码版本，选择可用的 Node.js，构建后台和正式安装包。OpenSSL 提示时输入原私钥口令。签名工具核对安装包的大小、SHA-512 和包内公钥，成功后脚本列出 `installer/dist/release/<版本>/` 下要上传的六个附件。若打包已成功、仅签名中断，在同一目录运行 `bash installer/release.sh --sign-only`。报错时提供失败阶段和末尾日志，私钥和口令留在本机。
+脚本读取源码版本，选择可用的 Node.js，构建后台和正式安装包。OpenSSL 提示时输入原私钥口令。签名工具核对安装包的大小、SHA-512 和包内公钥，成功后脚本列出 `installer/dist/release/<版本>/` 下的五个必传附件。构建目录中的组件 ZIP 单列为可选备份。若打包已成功、仅签名中断，在同一目录运行 `bash installer/release.sh --sign-only`。报错时提供失败阶段和末尾日志，私钥和口令留在本机。
 
-构建机会校验固定的 [NapCat Windows x64 组件](https://github.com/XingYunStar/NapCatQQ/releases/tag/v4.18.42)，将原始 ZIP 单独输出为 Release 附件。安装器先检查同目录附件或先前校验的组件缓存，缺少时从当前版本的 Release 下载，校验和解压完成才替换旧程序。NapCat 归档附带非商用许可；公开再分发时另核对 NTQQ 组件授权。
+选装 QQ 组件时，向导先查已校验的缓存和安装器同目录的 ZIP。需要联网时，先下载固定版本的上游归档。若上游下载失败或 SHA-256 不符，再尝试本项目的固定备份。当前组件的备份位置是 `v1.10.0` Release。两处文件使用同一个固定 SHA-256，校验和解压完成后才替换旧程序。[NapCat Windows x64 归档](https://github.com/XingYunStar/NapCatQQ/releases/tag/v4.18.42)
 
-**在 GitHub 发布。** 新建稳定 Release，标签对应打包的提交和源码版本。上传 `Setup.exe`、版本化主程序 EXE、同名 `.exe.blockmap`、`latest.yml`、`latest.yml.sig` 以及 `msgx-napcat-v4.18.42-x64.zip` 六个附件。新用户只需下载 `Setup.exe`；离线安装可将入口、主程序和组件 ZIP 放在同一目录。版本化主程序 EXE 仍供已安装客户端验签更新。开发构建不要替换同版本的已发布附件。
+**在 GitHub 发布。** 新建稳定 Release，标签对应打包的提交和源码版本。上传 `Setup.exe`、版本化主程序 EXE、同名 `.exe.blockmap`、`latest.yml` 和 `latest.yml.sig`。提供在线备份时，将构建目录里的 `msgx-napcat-v4.18.42-x64.zip` 按原名上传到 `v1.10.0`，后续沿用该组件的版本可直接复用这份附件。新用户在线安装只需下载 `Setup.exe`。离线安装可将入口、主程序和组件 ZIP 放在同一目录。NapCat 归档附带非商用许可，公开再分发时另核对 NTQQ 组件授权。
+
+组件下载地址在打包时写入安装器。只从本仓库下载组件的旧安装包仍需随 Release 提供配套 ZIP。要启用新下载顺序，先在已审核的源码上重新构建，再签署新清单。已公开发布的附件保留原样。
 
 **本地安装向导验收。** 在仓库根目录的普通 PowerShell 中依次执行 `conda run -n msgx --no-capture-output python -s installer/build_backend.py` 和 `npm.cmd run build:installer --prefix desktop -- --local-preview`。输出在 `installer/dist/release/<版本>-project-local/`，包名带 `unsigned`，沿用同一安装标识，在线更新关闭。隔离的双版本更新验证见 [安装版与公开更新](.agents/skills/msgx-windows-release/references/windows.md#安装版与公开更新)。
 
