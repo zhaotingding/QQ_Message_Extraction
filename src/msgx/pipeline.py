@@ -243,6 +243,9 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
             "vision_enabled": llm.vision_available,
             "api_provider": llm.cfg.get("api", {}).get("provider", "旧版 DeepSeek"),
             "api_model": llm.llm["model"],
+            "api_profile": llm.cfg.get("active_api_profile", ""),
+            "api_account_label": llm.cfg.get("api", {}).get("account_label", ""),
+            "api_auth_error": llm.authentication_issue,
             "spent_today_cny": round(self.llm.spent_today_cny(), 4),
             "budget_cny": self.cfg["llm"]["max_daily_cost_cny"],
             # 真实账单快照（可能为空：启动后 20 秒内还没抓第一次）。只读缓存，不打网络。

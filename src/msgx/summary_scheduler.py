@@ -139,6 +139,8 @@ class SummaryScheduler:
             return False
         if not available or not budget_ok:
             reason = "尚未配置模型密钥" if not available else "今日模型预算已用尽"
+            if not available and current_llm.authentication_issue:
+                reason = current_llm.authentication_issue
             self.store.save_summary_job(*args, "pending", now=now, error=reason + "，等待恢复")
             self._set_summary_schedule("pending", reason + "，自动摘要等待恢复", kind, start, end)
             return False
@@ -229,14 +231,23 @@ class SummaryScheduler:
         if saved:
             self.store.save_summary_job(kind, start, end, "done", now=time.time(), summary_id=saved["id"])
             state = "done"
-        elif self.store.retry_summary_job(kind, start, end, revision, time.time()):
+        else:
             request = self.store.summary_request((kind, start, end))
+            if "HTTP 401" in (job["error"] or ""):
+                # 已被接受的后台生成只能用原身份取回，修正密钥后再确认补生成。
+                bound = (self.llm.resume_snapshot(request["metadata"]) if request and request["response_id"]
+                         and not request["result"] else self.llm.snapshot())
+                if bound.authentication_issue:
+                    raise ValueError(bound.authentication_issue)
+                if not bound.key:
+                    ident = bound.cfg.get("active_api_profile") or "openai"
+                    raise ValueError(f"档案 [{ident}] 尚未配置密钥，请先在「设置 → 模型与 API 密钥」保存有效密钥")
+            if not self.store.retry_summary_job(kind, start, end, revision, time.time()):
+                raise ValueError("任务状态已变化，请刷新后重新确认")
             if request and (not request["response_id"] or request["result"] and
                             request["result"]["choices"][0]["finish_reason"] != "stop"):
                 self.store.clear_summary_request((kind, start, end))
             state = "pending"
-        else:
-            raise ValueError("任务状态已变化，请刷新后重新确认")
         log.info("用户确认恢复%s：%s 至 %s；原尝试 %s 次；状态 %s",
                  PERIOD_NAMES[kind], start, end, job["attempts"], state)
         self._summary_wake.set()

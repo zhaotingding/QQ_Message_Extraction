@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -12,7 +13,7 @@ from typing import Callable
 
 import aiohttp
 
-from . import api_settings, security, pricing
+from . import api_settings, credentials, security, pricing
 
 log = logging.getLogger("msgx.llm")
 
@@ -23,6 +24,10 @@ class BudgetExceeded(Exception):
 
 class APIRequestRejected(RuntimeError):
     """服务端拒绝了请求；媒体后台也不能按临时网络故障自动重发。"""
+
+
+class CredentialNotSubmitted(APIRequestRejected):
+    """本地凭据缺失或这把密钥已被明确拒绝，本次没有提交请求。"""
 
 
 class RetryableRequestError(RuntimeError):
@@ -46,15 +51,18 @@ def _safe_request_id(value) -> str:
     return value if re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", value) else ""
 
 
-def _http_error(status: int, body: str, headers) -> str:
-    """只保留短诊断标识，不记录可能回显密钥、聊天或图片的 message/原始正文。"""
+def _error_object(body: str) -> dict:
     try:
         data = json.loads(body)
         error = data.get("error", {}) if isinstance(data, dict) else {}
     except (ValueError, TypeError):
-        error = {}
-    if not isinstance(error, dict):
-        error = {}
+        return {}
+    return error if isinstance(error, dict) else {}
+
+
+def _http_error(status: int, body: str, headers, summary: str = "API 请求未成功") -> str:
+    """只保留短诊断标识，不记录可能回显密钥、聊天或图片的 message/原始正文。"""
+    error = _error_object(body)
     fields = {name: error.get(name) for name in ("type", "code", "param")}
     fields["request_id"] = headers.get("x-request-id")
     safe = []
@@ -65,7 +73,7 @@ def _http_error(status: int, body: str, headers) -> str:
         if re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,96}", value):
             safe.append(f"{name}={value}")
     detail = "；".join(safe) or "服务端未提供可安全显示的错误标识"
-    return f"HTTP {status}：API 请求未成功；{detail}（原始响应已隐藏）"
+    return f"HTTP {status}：{summary}；{detail}（原始响应已隐藏）"
 
 
 class IncompleteResponse(RuntimeError):
@@ -131,6 +139,7 @@ class LLM:
         self.key = ""
         self._session: aiohttp.ClientSession | None = None
         self._session_owner: LLM | None = None
+        self._invalid_keys: dict[tuple[str, str, bytes], str] = {}
 
     # ---------- lifecycle ----------
 
@@ -140,7 +149,45 @@ class LLM:
 
     @property
     def available(self) -> bool:
-        return bool(self.llm.get("enabled") and self.key)
+        return bool(self.llm.get("enabled") and self.key and not self.authentication_issue)
+
+    def _credential_identity(self, key: str) -> tuple[str, str, bytes]:
+        return self.cfg.get("active_api_profile") or "openai", self.llm["base_url"], hashlib.sha256(key.encode()).digest()
+
+    @property
+    def authentication_issue(self) -> str:
+        rejected = (self._session_owner or self)._invalid_keys
+        return rejected.get(self._credential_identity(self.key), "") if rejected and self.key else ""
+
+    def _request_key(self) -> str:
+        # 每次提交和取回都按当前任务固定的档案重新读钥，替换后即可恢复。
+        if self.llm.get("credential_store"):
+            from .config import api_key
+            self.configure(api_key(self.cfg))
+            if not self.key:
+                raise CredentialNotSubmitted("该 API 地址未配置安全密钥，或密钥已删除")
+        issue = self.authentication_issue
+        if issue:
+            raise CredentialNotSubmitted(issue)
+        return self.key
+
+    def _authentication_failure(self, body: str, headers, used_key: str) -> APIRequestRejected:
+        identity = self._credential_identity(used_key)
+        ident, url, _ = identity
+        fingerprint = credentials.fingerprint(used_key)
+        if self.llm.get("credential_store"):
+            label = self.cfg.get("api", {}).get("account_label") or "未填写账户备注"
+            summary = (f"{label} [{ident}] · {urlsplit(url).hostname} · 密钥指纹 {fingerprint} 认证失败。"
+                       "请在「设置 → 模型与 API 密钥」核对该档案并保存有效密钥，再手动重试")
+        else:
+            summary = f"{urlsplit(url).hostname} 密钥认证失败，请核对本机配置的环境变量或 API 密钥后重试"
+        detail = _http_error(401, body, headers, summary)
+        # 只对明确的无效密钥停止后续上传；其它账号、独立图片档案及新密钥照常工作。
+        if _error_object(body).get("code") == "invalid_api_key":
+            (self._session_owner or self)._invalid_keys[identity] = detail
+        error = APIRequestRejected(detail)
+        error.request_id = _safe_request_id(headers.get("x-request-id"))
+        return error
 
     async def session(self) -> aiohttp.ClientSession:
         if self._session_owner is not None:
@@ -336,6 +383,8 @@ class LLM:
                 raise  # 已接受的后台任务保留 ID，不能因查询失败重新提交。
             if request_key and isinstance(exc, (RetryableRequestError, APIRequestRejected)):
                 self.store.clear_summary_request(request_key)
+            if isinstance(exc, CredentialNotSubmitted):
+                raise  # 本地拦下的请求不产生一笔新的 API 账目。
             if isinstance(exc, RequestNotSent):
                 # 保留尝试记录和每日次数，但不以这次未发出的请求触发“金额未知”保护。
                 self.store.record_api_call(ts=started, purpose=purpose, source_ids=source_ids or [], model=payload["model"],
@@ -421,6 +470,8 @@ class LLM:
     ) -> str:
         saved = self.store.summary_request(request_key) if request_key else None
         resuming = bool(saved and saved["metadata"]["signature"] == request_signature and saved["response_id"])
+        if self.authentication_issue and not (resuming and saved["result"]):
+            self._request_key()
         if not self.available and not (resuming and saved["result"]):
             raise RuntimeError("LLM 未配置 api_key")
         if not resuming and not self.budget_ok():
@@ -560,11 +611,7 @@ class LLM:
         raise RetryableRequestError(f"请求失败（已重试 {n} 次）: {last}")
 
     async def _post_once(self, payload: dict) -> dict:
-        if self.llm.get("credential_store"):
-            from .config import api_key
-            self.configure(api_key(self.cfg))
-            if not self.key:
-                raise RuntimeError("该 API 地址未配置安全密钥，或密钥已删除")
+        used_key = self._request_key()
         s = await self.session()
         base = self.llm["base_url"].rstrip("/")
         responses = self.llm.get("protocol") == "responses" or bool(payload.get("background"))
@@ -587,7 +634,7 @@ class LLM:
         encoded = json.dumps(outgoing).encode("utf-8")
         paced = len(encoded) > 64 * 1024
         headers = {
-            "Authorization": f"Bearer {self.key}",
+            "Authorization": f"Bearer {used_key}",
             "Content-Type": "application/json",
             "Content-Length": str(len(encoded)),
         }
@@ -648,6 +695,10 @@ class LLM:
                         except json.JSONDecodeError:
                             raise AmbiguousResponseError("API 响应不是完整 JSON，用量未知；未自动重发") from None
                     error_body = await r.text()
+                    if r.status == 401:
+                        error = self._authentication_failure(error_body, r.headers, used_key)
+                        log.warning("API 密钥认证失败：%s", error)
+                        raise error
                     last = _http_error(r.status, error_body, r.headers)
                     if urlsplit(base).hostname == "api.openai.com" and outgoing.get("service_tier") == "flex" and _flex_unavailable(r.status, error_body):
                         raise _FlexUnavailable(last)
@@ -734,13 +785,16 @@ class LLM:
             data = await self._retrieve_response(response_id)
 
     async def _retrieve_response(self, response_id: str) -> dict:
+        used_key = self._request_key()
         session = await self.session()
         try:
             async with session.get(f"{self.llm['base_url'].rstrip('/')}/responses/{response_id}",
-                                   headers={"Authorization": f"Bearer {self.key}"}, allow_redirects=False,
+                                   headers={"Authorization": f"Bearer {used_key}"}, allow_redirects=False,
                                    timeout=aiohttp.ClientTimeout(total=60, connect=30)) as response:
                 if response.status == 200:
                     return await self._read_response(response)
+                if response.status == 401:
+                    raise self._authentication_failure(await response.text(), response.headers, used_key)
                 if response.status in RETRY_STATUS:
                     raise BackgroundResponsePending(f"后台结果查询暂不可用（HTTP {response.status}），稍后继续取回同一响应")
                 raise APIRequestRejected(_http_error(response.status, await response.text(), response.headers))
@@ -874,6 +928,8 @@ class LLM:
         临时失败返回 False；不可重试的 API 拒绝交给媒体层记录为 rejected，
         防止后台重复提交。两种情况均保留本地 OCR，不影响后续消息接收。
         """
+        if self.authentication_issue:
+            self._request_key()
         if not self.vision_available:
             return "", False
         if not self.budget_ok():

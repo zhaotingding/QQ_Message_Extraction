@@ -286,15 +286,75 @@ class BackgroundSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.api_usage_details()["items"], [])
 
     async def test_retrieval_rejection_keeps_id_without_false_unknown_bill(self):
+        self.cfg["llm"]["credential_store"] = True
+        self.cfg["active_api_profile"] = "original"
+        keys = {"original":"synthetic-first", "other":"synthetic-other"}
+        headers_seen = []
         @asynccontextmanager
         async def get(url, **options):
-            yield SimpleNamespace(status=401, headers={}, text=AsyncMock(return_value='{"error":{"code":"invalid_api_key"}}'))
+            headers_seen.append(options["headers"]["Authorization"])
+            if len(headers_seen) == 1:
+                yield SimpleNamespace(status=401, headers={}, text=AsyncMock(return_value='{"error":{"code":"invalid_api_key"}}'))
+            else:
+                yield response("completed")
         self.llm.session.return_value.get = get
-        with patch("msgx.llm.asyncio.sleep", new=AsyncMock()):
+        with patch("msgx.credentials.read", side_effect=lambda url, profile_id: keys[profile_id]), \
+                patch("msgx.llm.asyncio.sleep", new=AsyncMock()):
             with self.assertRaises(APIRequestRejected):
                 await self.run_daily()
-        self.assertEqual(self.store.summary_request(self.key)["response_id"], "resp_test")
-        self.assertEqual(self.store.api_usage_details()["items"], [])
+            self.assertEqual(self.store.summary_request(self.key)["response_id"], "resp_test")
+            self.assertEqual(self.store.api_usage_details()["items"], [])
+            self.cfg["active_api_profile"] = "other"
+            with self.assertRaises(APIRequestRejected):
+                await self.run_daily()
+            keys["original"] = "synthetic-fixed"
+            self.assertEqual((await self.run_daily())["content"], "完整摘要")
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(headers_seen, ["Bearer synthetic-first", "Bearer synthetic-fixed"])
+        self.assertEqual(len(self.store.api_usage_details()["items"]), 1)
+
+    async def test_invalid_summary_key_rotate_then_confirm_completes_original_day(self):
+        from msgx import credentials
+        self.cfg["llm"]["credential_store"] = True
+        self.cfg["active_api_profile"] = "summary_owner"
+        del self.llm.snapshot  # 验证真实快照会重新读取该档案的凭据。
+        vault = ["synthetic-invalid"]
+        attempts = []
+        @asynccontextmanager
+        async def post(url, **options):
+            attempts.append(options["headers"]["Authorization"])
+            if len(attempts) == 1:
+                yield SimpleNamespace(status=401, headers={"x-request-id":"req_auth"},
+                                      text=AsyncMock(return_value='{"error":{"code":"invalid_api_key"}}'))
+            else:
+                yield response("completed")
+        self.llm.session.return_value.post = post
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.cfg, pipe.store, pipe.llm = self.cfg, self.store, self.llm
+        pipe._stop = asyncio.Event()
+        pipe.summarizer = Summarizer(self.cfg, self.store, self.llm)
+        pipe._init_summary_scheduler()
+        d0, d1 = (date.fromisoformat(s) for s in self.key[1:])
+        with patch.object(credentials, "read", side_effect=lambda url, profile_id: vault[0]), \
+                patch("msgx.prefs.load_from_env", return_value=None):
+            self.assertFalse(await pipe._ensure_summary_period("daily", d0, d1, 1000, {}))
+            job = self.store.summary_job(*self.key)
+            self.assertEqual((job["state"],job["attempts"]), ("blocked",1))
+            self.assertIn("summary_owner", job["error"])
+            self.assertIsNone(self.store.summary_request(self.key))
+            with self.assertRaisesRegex(ValueError, "认证失败"):
+                pipe.retry_summary_job(*self.key, confirmed=True, revision=job["updated_at"])
+            vault[0] = ""
+            with self.assertRaisesRegex(ValueError, "summary_owner.*尚未配置密钥"):
+                pipe.retry_summary_job(*self.key, confirmed=True, revision=job["updated_at"])
+            self.assertEqual(self.store.summary_job(*self.key)["state"], "blocked")
+            self.assertEqual(len(attempts), 1)
+            vault[0] = "synthetic-corrected"
+            self.assertEqual(pipe.retry_summary_job(*self.key, confirmed=True, revision=job["updated_at"])["state"], "pending")
+            self.assertTrue(await pipe._ensure_summary_period("daily", d0, d1, 2000, {}))
+        self.assertEqual(attempts, ["Bearer synthetic-invalid","Bearer synthetic-corrected"])
+        self.assertEqual(self.store.summary_job(*self.key)["state"], "done")
+        self.assertEqual(self.store.summary_for_window("daily", *pipe._period_bounds(d0,d1))["content"], "完整摘要")
 
 
 if __name__ == "__main__":

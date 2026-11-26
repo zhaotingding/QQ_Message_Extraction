@@ -137,6 +137,8 @@ export function mount(container, app) {
         blocked.map(job => el('div', { className: 'summary-retry', title: failureTitle(job) },
           el('small', { 'data-tone': 'failure' }, job === latestFailure ? null : marker(job),
             job.start_date + ' — ' + job.end_date),
+          /HTTP 401\b|code=invalid_api_key\b/.test(job.error || '') ?
+            el('small', { 'data-tone': 'failure' }, '密钥认证失败，请在「设置 → 模型与 API 密钥」核对摘要档案') : null,
           button('确认补生成', async () => {
             if (await app.confirm('补生成摘要', '补生成 ' + job.start_date + ' — ' + job.end_date + ' 的摘要。原请求可能已计费，重新生成可能重复收费。')) {
               await operate('status.retrySummary', job)
@@ -174,7 +176,8 @@ export function mount(container, app) {
       metrics.replaceChildren(...entries.map(([label, value, detail]) => el('div', {},
         el('span', { className: 'muted' }, label), el('strong', {}, value), detail && el('small', {}, detail))))
       mode.textContent = [
-        h.ok ? [h.api_provider, h.api_model, h.llm_available ? '模型可用' : '模型未配置'].filter(Boolean).join(' · ') : '',
+        h.ok ? [h.api_provider, h.api_model, h.api_account_label, h.api_profile && '[' + h.api_profile + ']',
+          h.api_auth_error || (h.llm_available ? '模型密钥已配置' : '模型未配置')].filter(Boolean).join(' · ') : '',
         b.platform_error, h.image_analysis?.message,
       ].filter(Boolean).join(' · ')
       renderReports(h)

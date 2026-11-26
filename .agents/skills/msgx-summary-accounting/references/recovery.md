@@ -45,6 +45,8 @@
 
 北京00:05的余额读数在模拟UTC主机上曾被算作零点后57900秒；共用 `time_rules.BEIJING` 后为300秒。2026-10-15失败复现和修复回归见 `data/diagnostics/v0.9.9/protocol/timezone-reproduction.log`、`after-cost.log`；未改系统时区、历史账本或费率。费用专项另见 `tests/test_cost.py`、`test_usage.py`、`test_api_settings.py`。
 
+2026-11-26：结构化 HTTP 401 的 `invalid_api_key` 按任务实际档案、完整地址和所用密钥在服务内记忆。日志保留档案 ID、备注、主机、短指纹和允许显示的服务端标识。相同失效凭据在本地被拦下时不再新增账目，更换为新密钥后由用户确认恢复原日报。已接受的响应 ID 继续用原档案 GET。旧版 401 记录如果没有档案 ID，不可根据同模型或文件名反推历史密钥归属。隔离模拟见 `tests/test_api_settings.py` 和 `tests/test_background_summary.py`。
+
 ## 提示词与报告内容评估
 
 - 1.0.0 的 `prompt_evolution.py` 与原摘要调度共用循环，自动默认关闭；开启后默认每7天分析最近7天成稿，或由用户手动排队。`summary_prompt_versions` 保存内容窗口、报告ID与时间，`summary_prompt_state` 保存冻结请求；恢复/清空只切换动态版本。

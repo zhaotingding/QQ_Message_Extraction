@@ -33,7 +33,7 @@ class PeriodSchedulerTests(IsolatedAsyncioTestCase):
     def make_pipe(self):
         pipe = Pipeline.__new__(Pipeline)
         pipe.store = self.store
-        pipe.llm = SimpleNamespace(available=True, budget_ok=lambda: True)
+        pipe.llm = SimpleNamespace(available=True, authentication_issue="", budget_ok=lambda: True)
         pipe.llm.snapshot = lambda: pipe.llm
         pipe._stop = asyncio.Event()
         pipe._summary_wake = asyncio.Event()
@@ -228,7 +228,7 @@ class PeriodSchedulerTests(IsolatedAsyncioTestCase):
 
     async def test_current_profile_key_and_budget_are_reloaded_without_restart(self):
         self.add("2026-09-28")
-        current = SimpleNamespace(available=False, budget_ok=lambda: True)
+        current = SimpleNamespace(available=False, authentication_issue="", budget_ok=lambda: True)
         self.pipe.llm.snapshot = lambda: current
         # 启动时的旧密钥存在，但当前 profile 无密钥，不能误发旧 profile。
         await self.pipe._catch_up_summaries(self.clock("2026-09-29"))

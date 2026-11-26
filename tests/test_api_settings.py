@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from msgx import api_settings, credentials, prefs, security
 from msgx.config import DEFAULTS, api_key
-from msgx.llm import LLM, IncompleteResponse
+from msgx.llm import LLM, IncompleteResponse, APIRequestRejected, CredentialNotSubmitted
 from msgx.pipeline import Pipeline
 from msgx.store import Store
 from msgx.summarize import model_limits, Summarizer
@@ -598,6 +598,41 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             legacy = settings_api.handle(ctx, "settings.api.import", {"path":source})
             settings_api.handle(ctx, "settings.profile.restore", legacy)
             self.assertFalse(self.llm.snapshot().available)
+
+    async def test_invalid_key_is_attributed_and_only_unchanged_credential_is_blocked(self):
+        self.cfg.update(active_api_profile="team_a", api_profiles={"team_a":self.cfg["api"], "team_b":self.cfg["api"]})
+        self.cfg["api"]["account_label"] = "个人账户"
+        self.cfg["media"]["image_api_profile"] = "team_b"
+        vault = {"team_a":KEY, "team_b":KEY+"image"}
+        denied = Response({"error":{"code":"invalid_api_key", "message":"private " + KEY}}, status=401)
+        denied.headers["x-request-id"] = "req_fixture"
+        session = Mock()
+        session.post.side_effect = [denied, Response(self.response()), Response(self.response())]
+        with patch.object(credentials, "read", side_effect=lambda url, profile_id="": vault[profile_id]), \
+                patch.object(self.llm, "session", AsyncMock(return_value=session)), patch.dict(os.environ, {prefs.ENV_PREFS:""}):
+            with self.assertRaises(APIRequestRejected) as error:
+                await self.llm.snapshot().chat("summary", "text", require_complete=True)
+            self.assertIn("team_a", str(error.exception))
+            self.assertIn("个人账户", str(error.exception))
+            self.assertIn("invalid_api_key", str(error.exception))
+            self.assertNotIn(KEY, str(error.exception))
+            bad = self.llm.snapshot()
+            self.assertFalse(bad.available)
+            with self.assertRaises(CredentialNotSubmitted):
+                await bad.chat("summary", "second", require_complete=True)
+            self.assertEqual(session.post.call_count, 1)
+            rows = self.store.api_usage_details()["items"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["request_id"], "req_fixture")
+            image = self.llm.snapshot("image")
+            self.assertTrue(image.available)
+            await image.chat("image", "text", require_complete=True)
+            self.assertEqual(session.post.call_args.kwargs["headers"]["Authorization"], "Bearer "+vault["team_b"])
+            vault["team_a"] = KEY+"fixed"
+            self.assertEqual(await bad.chat("summary", "retry", require_complete=True), "完整摘要")
+            self.assertEqual(session.post.call_args.kwargs["headers"]["Authorization"], "Bearer "+vault["team_a"])
+            self.assertFalse(self.llm.snapshot().authentication_issue)
+            self.assertEqual(session.post.call_count, 3)
 
     async def test_stream_disconnect_does_not_repeat_billable_request(self):
         class Broken(Response):

@@ -579,7 +579,9 @@ class StatusPage:
         else:
             self._apply_billing(b)
 
-        if not data.get("llm_available"):
+        if data.get("api_auth_error"):
+            self.v_llm.set(data["api_auth_error"])
+        elif not data.get("llm_available"):
             self.v_llm.set("未配置 API Key（不生成摘要或解析图片）")
         elif data.get("vision_enabled"):
             self.v_llm.set("已配置 · 手动图片解析已开启")

@@ -228,7 +228,7 @@ class TopicReports:
                 return {"name": name, "state": "ready", "note": "没有新的相关日报" if row else "现有日报中没有匹配这个主题的段落"}
             llm = self.llm.snapshot()
             if not llm.available:
-                raise ValueError("请先在设置中配置摘要 API")
+                raise ValueError(llm.authentication_issue or "请先在设置中配置摘要 API")
             if not llm.budget_ok():
                 raise ValueError("今日模型预算已达上限")
             work = {"draft": [{k: s[k] for k in ("id","title","body")} for s in sections],

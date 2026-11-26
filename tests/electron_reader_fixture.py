@@ -20,7 +20,7 @@ def seed(root: Path) -> dict:
     try:
         today = datetime.now(BEIJING).date()
         store.save_summary_job("daily", today.isoformat(), (today + timedelta(days=1)).isoformat(),
-                               "blocked", now=now, attempts=4, error="隔离请求失败示例")
+                               "blocked", now=now, attempts=1, error="HTTP 401 code=invalid_api_key 隔离请求失败示例")
         midnight = int(datetime.combine(today, datetime.min.time(), BEIJING).timestamp())
         report_id = store.add_summary("", midnight-86400, midnight, 1, text, "daily")
         store.start_topic("rag", "RAG", {})

@@ -162,6 +162,7 @@ async function run() {
     await wait(() => evaluate("!!document.querySelector('.status-summary-heading .summary-failure-light')"), '摘要失败灯未出现在报告标题旁')
     assert.equal(await evaluate("document.querySelector('.summary-retry').closest('li').querySelector('strong').textContent"), '日报')
     assert.equal(await evaluate("document.querySelector('.summary-retry button').textContent"), '确认补生成')
+    assert.ok(await evaluate("document.querySelector('.summary-retry').textContent.includes('密钥认证失败')"))
     assert.match(await evaluate("document.querySelector('.summary-retry small').textContent"), /^\d{4}-\d{2}-\d{2} — \d{4}-\d{2}-\d{2}$/)
     assert.equal(await evaluate("document.querySelector('.status-summary').textContent.includes('隔离请求失败示例')"), false)
     await evaluate("document.querySelector('[data-page=logs]').click()")
