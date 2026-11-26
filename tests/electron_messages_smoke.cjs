@@ -49,9 +49,10 @@ module.exports = async function checkMessages(evaluate, capture) {
   await click('关键词消息');
   await click('配置关键词');
   await wait(`document.querySelector('dialog[open] textarea')?.getAttribute('aria-label') === '关键词规则，每行一条'`, '规则窗口未打开');
-  await evaluate(`document.querySelector('dialog[open] textarea').value='实时验收入库'; true`);
+  await evaluate(`document.querySelector('dialog[open] textarea').value='re:^(?!.*广告).*(?:实时验收入库|重置|)'; true`);
   await click('保存并生效', 'dialog[open]');
   await wait(`[...document.querySelectorAll('.msgx-view-keywords .msgx-hit-row button')].some(b => b.textContent === 'Electron 实时验收入库')`, '关键词筛选未生效');
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('.msgx-view-keywords .keyword-label')].map(e=>e.textContent)`), ['实时验收入库']);
   await evaluate(`[...document.querySelectorAll('.msgx-view-keywords .msgx-hit-row button')].find(b => b.textContent === 'Electron 实时验收入库').click(); true`);
   await wait(`[...document.querySelectorAll('#page-messages p')].some(p => p.textContent.includes('同群历史上下文'))`, '关键词未定位到同群历史');
   await click('返回关键词消息');

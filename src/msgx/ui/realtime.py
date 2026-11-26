@@ -15,7 +15,7 @@ from .. import prefs as prefs_mod
 from .. import security
 from ..config import abs_path
 from ..summarize import BEIJING
-from ..message_keywords import compile_rules, matching_message
+from ..message_keywords import compile_rules, keyword_preview, matching_message
 from ..store import Store
 from ..local_client import request_json
 from .common import FONT
@@ -432,10 +432,11 @@ class RealtimePage:
         for iid, row in self._rt_keyword_rows.items():
             ocr = " / ".join(image.get("ocr_text") or "" for image in row.get("images") or []).strip(" / ")
             body = " ".join((row.get("text", "") + (" OCR:" + ocr if ocr else "")).split())
+            labels = keyword_preview(self._rt_keyword_rules, row)["keyword_labels"]
             self.rt_keywords.insert("", "end", iid=iid, tags=("keyword",), values=(
                 datetime.fromtimestamp(row["ts"], BEIJING).strftime("%m-%d %H:%M:%S"),
                 row.get("group_name") or row.get("group_id"), row.get("sender_name", ""),
-                " / ".join(matching_message(self._rt_keyword_rules, row)), body[:400]))
+                " / ".join("、".join(item["examples"]) or "正则匹配" for item in labels), body[:400]))
         if selected and self.rt_keywords.exists(selected[0]):
             self.rt_keywords.selection_set(selected[0])
             self._keyword_selected()
