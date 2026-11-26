@@ -4,8 +4,10 @@ from __future__ import annotations
 import math
 import re
 from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
 
 DEFAULTS = {
+    "account_label": "",
     "provider": "OpenAI 官方", "base_url": "https://api.openai.com/v1",
     "protocol": "responses", "model": "gpt-6-luna", "reasoning": "none",
     "service_tier": "flex",
@@ -56,6 +58,10 @@ def validate(values: dict, *, stored: bool = False) -> dict:
     if set(values) - set(DEFAULTS):
         raise ValueError("API 配置包含未知字段；密钥必须在程序中单独保存")
     out = {**DEFAULTS, **values}
+    label = out["account_label"]
+    if not isinstance(label, str) or len(label.strip()) > 64 or not all(c.isprintable() for c in label) or "sk-" in label.lower():
+        raise ValueError("账户备注限 64 个可见字符，请填写自己辨认账户的名称")
+    out["account_label"] = label.strip()
     out["base_url"] = endpoint(str(out["base_url"]))
     if "service_tier" not in values and urlsplit(out["base_url"]).hostname != "api.openai.com":
         out["service_tier"] = "default"
@@ -139,7 +145,7 @@ def catalog(cfg: dict, prefs: dict) -> tuple[dict, str]:
     profiles = {name: validate(value, stored=True) for name, value in profiles.items()}
     if not profiles:
         raise ValueError("至少需要保留一个 API 配置")
-    if any(not isinstance(name, str) or not name.isidentifier() or len(name) > 64 for name in profiles):
+    if any(not valid_profile_id(name) for name in profiles):
         raise ValueError("API 配置标识无效")
     active = prefs.get("active_api_profile", cfg.get("active_api_profile", "openai"))
     if active in removed:
@@ -147,3 +153,75 @@ def catalog(cfg: dict, prefs: dict) -> tuple[dict, str]:
     if active not in profiles:
         raise ValueError("所选 API 配置不存在")
     return profiles, active
+
+
+def valid_profile_id(name) -> bool:
+    return isinstance(name, str) and name.isidentifier() and len(name) <= 64
+
+
+def _credential_ref(profile_id: str, base_url: str) -> dict:
+    from .credentials import target_name
+
+    if not valid_profile_id(profile_id):
+        raise ValueError("API 档案标识无效")
+    return {"store": "windows_credential_manager", "target": target_name(base_url, profile_id)}
+
+
+def export_document(profiles: dict, profile_id: str, values: dict) -> dict:
+    """只传公开参数和凭据引用；有已保存密钥时附上可核对的短指纹。"""
+    from . import credentials
+
+    profile = validate(values)
+    ref = _credential_ref(profile_id, profile["base_url"])
+    saved = profiles.get(profile_id)
+    if not saved or any(profile[field] != saved.get(field, "") for field in ("account_label", "base_url")):
+        raise ValueError("请先保存该档案的账户备注和 API 地址，再导出凭据引用")
+    document = {"profile_id": profile_id, **profile, "credential_ref": ref}
+    try:
+        key = credentials.read(profile["base_url"], profile_id=profile_id)
+    except credentials.CredentialError:
+        # 公开参数和定位信息始终可导出。仅在本机能读取该条目时附上指纹。
+        return document
+    if key:
+        ref["fingerprint"] = credentials.fingerprint(key)
+    return document
+
+
+def import_document(document: dict) -> dict:
+    if not isinstance(document, dict):
+        raise ValueError("API 配置必须是对象")
+    profile = validate({k: v for k, v in document.items() if k not in ("profile_id", "credential_ref")})
+    legacy = "profile_id" not in document and "credential_ref" not in document
+    # 旧文件无法证明来自哪个账户。独立草稿避免把当前用户另一个同地址密钥套进来。
+    ident = "import_" + uuid4().hex[:16] if legacy else document.get("profile_id")
+    ref = _credential_ref(ident, profile["base_url"])
+    supplied = document.get("credential_ref", {})
+    if not isinstance(supplied, dict):
+        raise ValueError("凭据引用必须包含存储方式与目标")
+    supplied = dict(supplied)
+    fingerprint = supplied.pop("fingerprint", "")
+    if not isinstance(fingerprint, str) or fingerprint and not re.fullmatch(r"[a-f0-9]{12}", fingerprint):
+        raise ValueError("密钥指纹格式无效")
+    if not legacy and supplied != ref:
+        raise ValueError("凭据引用与档案标识或完整 API 地址不一致，请重新导出该档案")
+    return {"id": ident, "profile": profile, "target": ref["target"], "fingerprint": fingerprint, "legacy": legacy}
+
+
+def restored_profile(profiles: dict, ident: str, values: dict, fingerprint: str = "") -> dict:
+    """校验要保存的参数及实际凭据身份；同名的其他账户或接口须另建档案。"""
+    incoming = validate(values)
+    if not valid_profile_id(ident):
+        raise ValueError("API 档案标识无效")
+    existing = profiles.get(ident)
+    if existing:
+        if not incoming["account_label"]:
+            incoming["account_label"] = existing["account_label"]
+        other_account = existing["account_label"] and existing["account_label"] != incoming["account_label"]
+        if existing["base_url"] != incoming["base_url"] or other_account:
+            raise ValueError(f"本机档案 [{ident}] 已用于另一地址或账户。请核对归属，或用「以当前参数新增」单独保存")
+    if fingerprint:
+        from . import credentials
+        local = credentials.fingerprint(credentials.read(incoming["base_url"], profile_id=ident))
+        if local and local != fingerprint:
+            raise ValueError(f"档案 [{ident}] 的本机密钥指纹 {local} 与导出时不同。请核对该账户，或「以当前参数新增」并单独设置密钥")
+    return incoming

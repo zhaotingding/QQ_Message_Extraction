@@ -87,7 +87,8 @@ class AutomationControls:
         old = self.profile_ids[self.profile.current()] if self.profile.current() >= 0 else self.page.prefs.get("image_api_profile", "")
         self.profile_ids = [""] + list(self.page._api_profiles)
         self.profile.configure(values=["跟随摘要 API"] + [
-            f"{profile['provider']} / {profile['model']} [{name}]" for name, profile in self.page._api_profiles.items()])
+            " · ".join(filter(None, (profile.get("account_label"), f"{profile['provider']} / {profile['model']} [{name}]")))
+            for name, profile in self.page._api_profiles.items()])
         self.profile.current(self.profile_ids.index(old) if old in self.profile_ids else 0)
 
     def load(self):

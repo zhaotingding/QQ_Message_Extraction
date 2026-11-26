@@ -6,6 +6,8 @@ import json
 import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
+from threading import RLock
 import sys
 import tempfile
 import unittest
@@ -531,6 +533,71 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "未配置安全密钥"):
                 await self.llm.chat("x", "y")
         session.post.assert_not_called()
+
+    async def test_portable_credential_identity_and_legacy_isolation(self):
+        from msgx import yaml_config
+        profile = {**api_settings.DEFAULTS, "account_label": "项目甲"}
+        profiles = {"account_a": profile}
+        doc = api_settings.export_document(profiles, "account_a", profile)
+        with self.assertRaisesRegex(ValueError, "先保存"):
+            api_settings.export_document(profiles, "account_a", {**profile, "account_label": "另一账户"})
+        wire = yaml_config.dumps(doc)
+        self.assertNotIn(KEY, wire)
+        restored = api_settings.import_document(yaml_config.loads(wire))
+        self.assertEqual((restored["id"], restored["profile"]["account_label"]), ("account_a", "项目甲"))
+        self.assertEqual(restored["target"], credentials.target_name(profile["base_url"], "account_a"))
+        self.assertEqual(restored["fingerprint"], credentials.fingerprint(KEY))
+        with patch.object(credentials, "read", return_value=KEY+"new"):
+            with self.assertRaisesRegex(ValueError, "指纹"):
+                api_settings.restored_profile({}, restored["id"], restored["profile"], restored["fingerprint"])
+        with patch.object(credentials, "read", return_value=""):
+            api_settings.restored_profile({}, restored["id"], restored["profile"], restored["fingerprint"])
+            self.assertNotIn("fingerprint", api_settings.export_document(profiles, "account_a", profile)["credential_ref"])
+        for tampered in ({**doc, "profile_id": "another_id"}, {**doc, "base_url":"https://other.invalid"},
+                         {**doc, "api_key":KEY}, {**doc, "credential_ref":{**doc["credential_ref"], "key":KEY}}):
+            with self.assertRaises(ValueError) as err:
+                api_settings.import_document(tampered)
+            self.assertNotIn(KEY, str(err.exception))
+        legacy = api_settings.import_document({"provider":"旧配置"})
+        self.assertTrue(legacy["legacy"])
+        self.assertNotEqual(legacy["id"], "openai")
+        self.assertNotEqual(legacy["target"], credentials.target_name(profile["base_url"], "openai"))
+        self.assertNotEqual(api_settings.import_document({"provider":"旧配置"})["id"], legacy["id"])
+
+    async def test_desktop_import_is_draft_until_save_and_runtime_uses_original_scope(self):
+        from msgx import yaml_config
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
+        try:
+            import settings_api
+        finally:
+            sys.path.pop(0)
+        folder = Path(self.tmp.name)
+        ctx = SimpleNamespace(root=folder, base_cfg=self.cfg, prefs_file=folder/"prefs.yaml",
+                              prefs_lock=RLock(), reload_config=lambda: None)
+        profile = {**api_settings.DEFAULTS, "account_label":"项目乙"}
+        ctx.base_cfg = {**self.cfg, "api_profiles": {**self.cfg.get("api_profiles", {}), "openai":self.cfg["api"], "team_b":profile}}
+        source = folder/"portable.yaml"
+        vault = {"openai":KEY, "team_b":KEY+"second"}
+        def key_for(url, *, profile_id=""):
+            return vault.get(profile_id, "")
+        with patch.object(credentials, "read", side_effect=key_for), patch.dict(os.environ, {prefs.ENV_PREFS: str(ctx.prefs_file)}):
+            settings_api.handle(ctx, "settings.api.export", {"path":source, "id":"team_b", "profile":profile})
+            with patch.object(credentials, "read", side_effect=AssertionError("解析文件不应查询凭据")):
+                draft = settings_api.handle(ctx, "settings.api.import", {"path":source})
+            self.assertFalse(ctx.prefs_file.exists())
+            settings_api.handle(ctx, "settings.profile.restore", draft)
+            self.assertEqual(prefs.load_raw(ctx.prefs_file)["active_api_profile"], "team_b")
+            self.assertEqual(self.llm.snapshot().key, vault["team_b"])
+            self.assertNotIn(KEY, ctx.prefs_file.read_text(encoding="utf-8"))
+            settings_api.handle(ctx, "settings.profile.select", {"id":"openai"})
+            vault["team_b"] += "-rotated"
+            with self.assertRaisesRegex(ValueError, "指纹"):
+                settings_api.handle(ctx, "settings.profile.restore", draft)
+            self.assertEqual(self.llm.snapshot().key, vault["openai"])
+            source.write_text(yaml_config.dumps(profile), encoding="utf-8")
+            legacy = settings_api.handle(ctx, "settings.api.import", {"path":source})
+            settings_api.handle(ctx, "settings.profile.restore", legacy)
+            self.assertFalse(self.llm.snapshot().available)
 
     async def test_stream_disconnect_does_not_repeat_billable_request(self):
         class Broken(Response):

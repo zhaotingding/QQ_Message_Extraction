@@ -1186,10 +1186,11 @@ with patch("msgx.ui.settings.credentials.read", return_value="") as _read_key, \
           and not _save_key.called and _read_key.call_args.args == ("https://other.invalid/v1",))
 app.v_api_key.set(_fake_key)
 with patch("msgx.ui.settings.filedialog.asksaveasfilename", return_value="fake-api.yaml"), \
+        patch("msgx.ui.settings.credentials.read", return_value=_fake_key), \
         patch("msgx.gui.Path.write_text") as _write:
     app.export_api_config()
     _export = yaml_config.loads(_write.call_args.args[0])
-    check("导出只含公开配置，不含未保存密钥", set(_export) == set(api_settings.DEFAULTS)
+    check("导出公开参数与凭据引用，不含明文密钥", set(_export) == set(api_settings.DEFAULTS) | {"profile_id", "credential_ref"}
           and _fake_key not in _write.call_args.args[0])
 with patch("msgx.ui.settings.filedialog.askopenfilename", return_value="fake-api.yaml"), \
         patch("msgx.gui.Path.read_text", return_value=yaml_config.dumps(api_settings.DEFAULTS)):
@@ -1202,7 +1203,12 @@ with patch("msgx.ui.settings.filedialog.askopenfilename", return_value="fake-api
     check("拒绝含密钥配置文件且错误不回显密钥", "导入失败" in app.status.get() and _fake_key not in app.status.get())
 with patch("msgx.ui.settings.credentials.delete") as _delete:
     app.delete_api_key()
-    check("删除仅作用于当前接口", _delete.call_args.args == ("https://api.openai.com/v1",))
+    check("待保存导入草稿不会误删当前档案密钥", not _delete.called)
+    check("旧文件创建独立待保存档案", app._api_import["legacy"] and app.save_api_profile()
+          and app._api_selected.startswith("import_"))
+    app.delete_api_key()
+    check("明确删除仅作用于导入档案", _delete.call_args.args == ("https://api.openai.com/v1",)
+          and _delete.call_args.kwargs["profile_id"] == app._api_selected)
 app.v_api["base_url"].set("http://other.invalid/v1")
 with patch("msgx.ui.settings.credentials.save") as _save_key, patch("msgx.gui.prefs_mod.save") as _save_prefs:
     check("无效地址禁止保存", not app.save_prefs() and not _save_key.called and not _save_prefs.called)
@@ -1240,9 +1246,11 @@ with patch("msgx.gui.prefs_mod.save") as _save_prefs, patch("msgx.ui.settings.cr
         app.reload_prefs()
         check("重新加载保留选择与配置", app._api_selected == "openai"
               and app.v_api["model"].get() == "my-openai-model")
+    _previous_profiles = dict(app._api_profiles)
     app.add_api_profile()
     check("可新增自定义且不覆盖内置配置", app._api_selected == "custom_1"
-          and len(app._api_profiles) == 3 and not app.v_api_key.get())
+          and {k:v for k,v in app._api_profiles.items() if k != "custom_1"} == _previous_profiles
+          and not app.v_api_key.get())
     app.v_api["provider"].set("自定义测试平台")
     app.v_api_key.set(_fake_key)
     app.save_api_profile()

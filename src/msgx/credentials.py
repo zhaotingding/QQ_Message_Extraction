@@ -46,6 +46,11 @@ def target_name(url: str, profile_id: str = "") -> str:
     return _target(url, profile_id)  # 仅公开凭据定位标识，不读取、解密或输出密钥。
 
 
+def fingerprint(key: str) -> str:
+    """供同一账户的密钥轮换与界面核对使用，不显示密钥字符。"""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:12] if key else ""
+
+
 def save(url: str, key: str, *, profile_id: str = "") -> None:
     key = key.strip()
     if not key or any(c.isspace() for c in key) or len(key.encode("utf-8")) > 2500:

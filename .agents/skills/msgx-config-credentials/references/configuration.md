@@ -48,6 +48,8 @@ API参数条目数量不等于调用角色数量：`active_api_profile` 供摘�
 
 设置页显示实际主配置/偏好路径、profile ID与Windows凭据目标。密钥不是存于某个YAML文件；不要为满足“显示在哪个文件”伪造路径或导出明文。`credentials.target_name()`只描述归属，不泄露密钥。新建和当前配置统一Responses；历史请求按保存协议恢复，不能为了迁移改写在途快照。
 
+2026-11-26：`api_settings.export_document` 输出 `profile_id`、用户填写的 `account_label` 和 `credential_ref`。目标由 ID 与规范化后的完整地址计算，可读取系统密钥时附上 12 位 SHA-256 指纹。导入先预览，保存时核对本机档案，再绑定摘要用途。缺少身份字段的旧 YAML 生成独立草稿。同一地址可有多个账户，文件名和模型名都不足以识别其密钥。隔离往返及不同凭据冲突见 `tests/test_api_settings.py`。
+
 相同地址的不同profile、同一profile的不同完整地址均隔离密钥。凭据保存失败而普通设置已成功时，只报告实际结果；不能清空仍未保存的密钥，也不能以“已配置”替代本次保存成功提示。
 
 完整地址指经 `api_settings.endpoint()` 规范化后的地址：去除两端空白，主机名按IDNA转换并小写，移除默认443端口和路径末尾斜杠，保留路径大小写。`credentials._target()` 用该地址和profile生成凭据标识；空profile与 `openai` 保持既有兼容标识。调整规范化或标识规则前核对已有凭据归属，避免使原密钥不可读或串用。此处为2026-10-15源码静态核对，未实写Windows凭据。

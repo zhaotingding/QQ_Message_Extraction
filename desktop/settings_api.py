@@ -92,7 +92,11 @@ def _profiles(ctx, action, values, saved):
         profiles[active] = api_settings.validate(values["profile"])
     else:
         active = values["id"]
-        if active not in profiles:
+        if action == "restore":
+            profiles[active] = api_settings.restored_profile(profiles, active, values["profile"], values.get("fingerprint", ""))
+            if active in saved.get("deleted_api_profiles", []):
+                changes["deleted_api_profiles"] = [name for name in saved["deleted_api_profiles"] if name != active]
+        elif active not in profiles:
             raise ValueError("此 API 配置已不存在，请重新加载设置")
         if action == "save":
             profiles[active] = api_settings.validate(values["profile"])
@@ -115,19 +119,19 @@ def _credential(ctx, action, values, saved):
     url = api_settings.endpoint(values["base_url"])
     if action in ("save", "delete") and url != profiles[profile_id]["base_url"]:
         raise ValueError("请先保存当前 API 地址")
-    configured = False
+    key = ""
     if action == "save":
         key = values["key"].strip()
         if not key:
             raise ValueError("请输入新密钥")
         security.register(key)
         credentials.save(url, key, profile_id=profile_id)
-        configured = True
     elif action == "delete":
         credentials.delete(url, profile_id=profile_id)
     else:
-        configured = bool(credentials.read(url, profile_id=profile_id))
-    return {"configured": configured, "target": credentials.target_name(url, profile_id)}
+        key = credentials.read(url, profile_id=profile_id)
+    return {"configured": bool(key), "fingerprint": credentials.fingerprint(key),
+            "target": credentials.target_name(url, profile_id)}
 
 
 def _image_changes(ctx, values, saved, profiles):
@@ -293,15 +297,17 @@ def _handle_prefs(ctx, action, payload):
         return {"theme": theme}
     if action == "settings.icon":
         return _save_icon(ctx, Path(payload["path"]), saved)
-    if action in ("settings.profile.select", "settings.profile.save", "settings.profile.add", "settings.profile.delete"):
+    if action in ("settings.profile.select", "settings.profile.save", "settings.profile.add", "settings.profile.delete",
+                  "settings.profile.restore"):
         return _profiles(ctx, action.rsplit(".", 1)[1], payload, saved)
     if action in ("settings.key.status", "settings.key.save", "settings.key.delete"):
         return _credential(ctx, action.rsplit(".", 1)[1], payload, saved)
     if action == "settings.api.import":
-        return api_settings.validate(yaml_config.read(payload["path"]))
+        return api_settings.import_document(yaml_config.read(payload["path"]))
     if action == "settings.api.export":
-        profile = api_settings.validate(payload["profile"])
-        Path(payload["path"]).write_text(yaml_config.dumps(profile), encoding="utf-8", newline="\n")
+        profiles, _ = api_settings.catalog(ctx.base_cfg, saved)
+        document = api_settings.export_document(profiles, payload["id"], payload["profile"])
+        Path(payload["path"]).write_text(yaml_config.dumps(document), encoding="utf-8", newline="\n")
         return {"saved": True}
     if action == "settings.image.save":
         profiles, _ = api_settings.catalog(ctx.base_cfg, saved)
