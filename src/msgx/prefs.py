@@ -168,6 +168,8 @@ def apply_to_config(cfg: dict, prefs: dict) -> dict:
 
     prompt = str(prefs.get("summary_prompt") or "").strip()
     if prompt:
+        # 保留主 YAML 的原值，供下次任务在用户清空个人覆盖时读回。
+        out.setdefault("_base_summary_prompt", out.get("summary", {}).get("prompt", ""))
         out.setdefault("summary", {})["prompt"] = prompt
     try:
         target_chars = int(prefs.get("summary_target_chars") or 0)

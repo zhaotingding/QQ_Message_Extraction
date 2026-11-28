@@ -289,6 +289,36 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cfg, original)
         self.assertIs(snapshot._session_owner, self.llm)
 
+    async def test_report_settings_reset_is_visible_to_next_task_and_preserves_base(self):
+        from msgx.summarize import DEFAULT_DIGEST_PROMPT, digest_system
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "desktop"), *sys.path]):
+            import settings_api
+
+        folder = Path(self.tmp.name)
+        for base_prompt in ("", "项目主配置的写法"):
+            with self.subTest(base=base_prompt):
+                base = copy.deepcopy(self.cfg)
+                base["summary"]["prompt"] = base_prompt
+                user = {"summary_prompt": "个人定制写法", "ui": {"theme": "light"}}
+                cfg = prefs.apply_to_config(base, user)
+                ctx = SimpleNamespace(root=folder, config_path=None, base_cfg=base, cfg=cfg,
+                                      prefs_file=folder/"prefs.yaml", prefs_lock=RLock(), reload_config=lambda: None)
+                prefs.save(user, ctx.prefs_file)
+                worker = LLM(cfg, self.store)
+                with patch.dict(os.environ, {prefs.ENV_PREFS: str(ctx.prefs_file)}):
+                    frozen = worker.snapshot()
+                    fields = {"section": "reports", "summaryPrompt": DEFAULT_DIGEST_PROMPT, "targetChars": "800",
+                              "promptEvolution": {"days": 7, "interval_days": 7, "enabled": False}}
+                    view = settings_api.handle(ctx, "settings.save", fields)
+                    raw = prefs.load_raw(ctx.prefs_file)
+                    self.assertEqual(raw["summary_prompt"], DEFAULT_DIGEST_PROMPT if base_prompt else "")
+                    self.assertEqual(view["summaryPrompt"], DEFAULT_DIGEST_PROMPT)
+                    self.assertEqual(raw["ui"], user["ui"])
+                    self.assertEqual(digest_system(800, worker.snapshot().cfg["summary"]["prompt"]), digest_system(800))
+                    self.assertEqual(frozen.cfg["summary"]["prompt"], user["summary_prompt"])
+                    settings_api.handle(ctx, "settings.save", {**fields, "summaryPrompt": ""})
+                    self.assertEqual(worker.snapshot().cfg["summary"]["prompt"], base_prompt)
+
     async def test_accounting_distinguishes_requested_tier_and_sanitizes_request_ids(self):
         value = self.response()
         value["usage"]["input_tokens_details"]["cache_write_tokens"] = 0

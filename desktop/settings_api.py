@@ -10,7 +10,7 @@ from msgx.app_icon import selected_icon
 from msgx.config import abs_path, config_path
 from msgx.image_policy import default_keyword_rules, screen_image, validate_analysis
 from msgx.topic_reports import DEFAULT_TOPIC_PROMPT
-from msgx.summarize import DEFAULT_DIGEST_PROMPT, DIGEST_DEFAULT_CHARS
+from msgx.summarize import DEFAULT_DIGEST_PROMPT, DIGEST_DEFAULT_CHARS, resolve_digest_prompt, stored_digest_prompt
 
 
 FILTER_FLAGS = ("skip_face_only", "skip_image_only", "skip_forward", "skip_record")
@@ -56,7 +56,7 @@ def _settings(ctx, saved):
         "configPath": str(config_path(ctx.config_path, root=ctx.root)), "defaultPrompt": DEFAULT_DIGEST_PROMPT,
         "defaultTopicPrompt": DEFAULT_TOPIC_PROMPT,
         "topicPrompt": saved.get("topic_prompt") or summary.get("topic_prompt") or DEFAULT_TOPIC_PROMPT,
-        "summaryPrompt": saved.get("summary_prompt") or summary.get("prompt") or DEFAULT_DIGEST_PROMPT,
+        "summaryPrompt": resolve_digest_prompt(saved.get("summary_prompt") or summary.get("prompt")),
         "targetChars": target_chars if 1 <= target_chars <= 100000 else DIGEST_DEFAULT_CHARS,
         "promptEvolution": {"enabled": False, "days": 7, "interval_days": 7,
                             **summary.get("prompt_evolution", {}), **saved.get("prompt_evolution", {})},
@@ -203,6 +203,9 @@ def _save_settings(ctx, values, saved):
         changes = {**_api_changes(profiles, active), **_image_changes(ctx, values, saved, profiles)}
         for collect in parts.values():
             changes.update(collect(values, saved))
+    if "summary_prompt" in changes:
+        base_prompt = ctx.base_cfg.get("summary", {}).get("prompt")
+        changes["summary_prompt"] = stored_digest_prompt(changes["summary_prompt"], base_prompt)
     return _settings(ctx, _save(ctx, changes))
 
 

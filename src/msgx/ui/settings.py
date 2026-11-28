@@ -12,7 +12,7 @@ from .. import prefs as prefs_mod
 from .. import api_settings, credentials, security, yaml_config
 from ..config import abs_path
 from ..store import Store
-from ..summarize import DEFAULT_DIGEST_PROMPT, DIGEST_DEFAULT_CHARS
+from ..summarize import DEFAULT_DIGEST_PROMPT, DIGEST_DEFAULT_CHARS, resolve_digest_prompt, stored_digest_prompt
 from ..message_keywords import compile_rules
 from ..local_client import request_json
 from .common import FONT
@@ -344,7 +344,8 @@ class SettingsPage:
     def _summary_options(self) -> dict:
         """仅使用已保存的设置，生成过程中编辑提示词不会改变当前请求。"""
         config = self.cfg.get("summary", {})
-        prompt = str(self.prefs.get("summary_prompt") or config.get("prompt") or DEFAULT_DIGEST_PROMPT)
+        base_prompt = self.cfg.get("_base_summary_prompt", config.get("prompt"))
+        prompt = resolve_digest_prompt(self.prefs.get("summary_prompt") or base_prompt)
         try:
             chars = int(self.prefs.get("summary_target_chars") or config.get("target_chars") or DIGEST_DEFAULT_CHARS)
         except (TypeError, ValueError):
@@ -383,7 +384,10 @@ class SettingsPage:
             "api": profile,
             "api_profiles": {**self._api_profiles, self._api_selected: profile},
             "active_api_profile": self._api_selected,
-            "summary_prompt": self.txt_summary_prompt.get("1.0", "end").strip(),
+            "summary_prompt": stored_digest_prompt(
+                self.txt_summary_prompt.get("1.0", "end"),
+                self.cfg.get("_base_summary_prompt", self.cfg.get("summary", {}).get("prompt")),
+            ),
             "summary_target_chars": target_chars,
             "groups": groups,
             "filters": {
