@@ -344,8 +344,15 @@ class LLM:
     def spent_today_cny(self) -> float:
         return self.store.daily_cost_cny(time.strftime("%Y-%m-%d", time.gmtime(time.time() + 8 * 3600)))
 
+    def budget_wait_reason(self) -> str:
+        spent = self.spent_today_cny()
+        limit = float(self.llm.get("max_daily_cost_cny", 10.0))
+        if spent < limit:
+            return ""
+        return f"今日模型预算已用尽（本地估算已用 ¥{spent:.2f}，日上限 ¥{limit:.2f}）"
+
     def budget_ok(self) -> bool:
-        return self.spent_today_cny() < float(self.llm.get("max_daily_cost_cny", 10.0))
+        return not self.budget_wait_reason()
 
     # ---------- core call ----------
 
@@ -474,8 +481,8 @@ class LLM:
             self._request_key()
         if not self.available and not (resuming and saved["result"]):
             raise RuntimeError("LLM 未配置 api_key")
-        if not resuming and not self.budget_ok():
-            raise BudgetExceeded(f"今日预算已达上限 {self.llm['max_daily_cost_cny']} 元")
+        if not resuming and (reason := self.budget_wait_reason()):
+            raise BudgetExceeded(reason)
 
         payload = {
             "model": model or self.llm["model"],

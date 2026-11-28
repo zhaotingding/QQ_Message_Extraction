@@ -14,6 +14,7 @@ from .prompt_evolution import PromptEvolution
 log = logging.getLogger("msgx.summary_scheduler")
 
 PERIOD_NAMES = {"daily": "日报", "weekly": "周报", "monthly": "月报"}
+BUDGET_RECHECK = "接收服务运行时，北京时间次日零点后自动再检查"
 
 def _next_month(day: date) -> date:
     return (day.replace(day=28) + timedelta(days=4)).replace(day=1)
@@ -128,21 +129,26 @@ class SummaryScheduler:
         if job and job["state"] == "empty":
             # 空周期尚未付费生成；晚入库或新选入图片可在后续检查中恢复。
             self.store.save_summary_job(*args, "pending", now=now)
+        # 取回已接受的响应用原任务档案，当前摘要档案和当天预算只限制新提交。
+        reason = ""
         try:
-            current_llm = self.llm.snapshot() if not resuming else None
-            available = resuming or current_llm.available
-            budget_ok = resuming or (available and current_llm.budget_ok())
+            if not resuming:
+                current_llm = self.llm.snapshot()
+                if not current_llm.available:
+                    reason = (current_llm.authentication_issue or "尚未配置模型密钥") + "，等待恢复"
+                elif budget := current_llm.budget_wait_reason():
+                    reason = f"{budget}。{BUDGET_RECHECK}"
         except Exception as exc:  # noqa: BLE001
             detail = "模型配置读取失败：" + security.redact(str(exc))[:200] + "；已停止自动重试，请检查设置"
             self.store.save_summary_job(*args, "blocked", now=now, error=detail)
             self._set_summary_schedule("blocked", detail, kind, start, end)
             return False
-        if not available or not budget_ok:
-            reason = "尚未配置模型密钥" if not available else "今日模型预算已用尽"
-            if not available and current_llm.authentication_issue:
-                reason = current_llm.authentication_issue
-            self.store.save_summary_job(*args, "pending", now=now, error=reason + "，等待恢复")
-            self._set_summary_schedule("pending", reason + "，自动摘要等待恢复", kind, start, end)
+        if reason:
+            # 一份补报的等待原因只在变化时写入和记录，同一天的轮询不会重复刷日志。
+            if not job or job["state"] != "pending" or job["error"] != reason:
+                self.store.save_summary_job(*args, "pending", now=now, error=reason)
+                log.info("%s %s 至 %s 等待生成：%s", PERIOD_NAMES[kind], start, end, reason)
+            self._set_summary_schedule("pending", reason, kind, start, end)
             return False
         if not self.store.claim_summary_job(*args, now, resume=resuming):
             return False
@@ -178,13 +184,18 @@ class SummaryScheduler:
             else:
                 state = "blocked"
             detail = security.redact(str(exc))[:240]
-            if state == "blocked":
+            if isinstance(cause, BudgetExceeded):
+                detail += f"。{BUDGET_RECHECK}"
+            elif state == "blocked":
                 detail += "；已停止自动重试，请检查记录"
             self.store.save_summary_job(*args, state, now=failed_at, attempts=attempts,
                                         next_attempt_at=retry_at, error=detail)
             self._set_summary_schedule(state, detail, kind, start, end)
-            log.warning("自动%s失败：%s 至 %s，第 %d 次，状态 %s（%s）",
-                        PERIOD_NAMES[kind], start, end, attempts, state, type(exc).__name__)
+            if state == "pending":
+                log.info("%s %s 至 %s 等待生成：%s", PERIOD_NAMES[kind], start, end, detail)
+            else:
+                log.warning("自动%s失败：%s 至 %s，第 %d 次，状态 %s（%s）",
+                            PERIOD_NAMES[kind], start, end, attempts, state, type(exc).__name__)
             return False
 
 
@@ -248,10 +259,11 @@ class SummaryScheduler:
                             request["result"]["choices"][0]["finish_reason"] != "stop"):
                 self.store.clear_summary_request((kind, start, end))
             state = "pending"
-        log.info("用户确认恢复%s：%s 至 %s；原尝试 %s 次；状态 %s",
-                 PERIOD_NAMES[kind], start, end, job["attempts"], state)
+        outcome = "已加入补生成队列，可在主页查看进度" if state == "pending" else "已找到原有成稿"
+        message = f"{PERIOD_NAMES[kind]} {start} 至 {end} {outcome}"
+        log.info("用户确认恢复%s（原尝试 %d 次）", message, job["attempts"])
         self._summary_wake.set()
-        return {"ok": True, "state": state}
+        return {"ok": True, "state": state, "message": message}
 
 
     async def _summary_loop(self) -> None:
@@ -304,8 +316,11 @@ class SummaryScheduler:
         next_dates = {"daily": tomorrow, "weekly": monday, "monthly": _next_month(now.date())}
         next_runs = {kind: datetime.combine(day, datetime_time.min, SHANGHAI).isoformat()
                      for kind, day in next_dates.items()}
-        failures = self.store.summary_jobs_in_state("pending", "retry", "waiting", "blocked")
-        failures = sorted(failures, key=lambda job: job["state"] != "blocked")[:10]
+        jobs = self.store.summary_jobs_in_state("pending", "retry", "waiting", "blocked")
+        # 单列最近十份排队任务，避免它们被早先待确认的失败记录挤出主页。
+        queued = [job for job in jobs if job["state"] == "pending"]
+        failures = [job for job in jobs if job["state"] != "pending"]
+        failures = sorted(failures, key=lambda job: job["state"] != "blocked")[:10] + queued[:10]
         return {**self.summary_schedule, "next_runs": next_runs, "failures": failures}
 
 

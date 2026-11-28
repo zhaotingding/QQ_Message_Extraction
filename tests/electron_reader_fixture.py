@@ -21,6 +21,10 @@ def seed(root: Path) -> dict:
         today = datetime.now(BEIJING).date()
         store.save_summary_job("daily", today.isoformat(), (today + timedelta(days=1)).isoformat(),
                                "blocked", now=now, attempts=1, error="HTTP 401 code=invalid_api_key 隔离请求失败示例")
+        for offset in (65, 66):
+            start = today - timedelta(days=offset)
+            store.save_summary_job("daily", start.isoformat(), (start + timedelta(days=1)).isoformat(),
+                                   "pending", now=now, error="今日模型预算已用尽（已用 ¥21.31，日上限 ¥10.00）。北京时间次日零点后自动检查")
         midnight = int(datetime.combine(today, datetime.min.time(), BEIJING).timestamp())
         report_id = store.add_summary("", midnight-86400, midnight, 1, text, "daily")
         store.start_topic("rag", "RAG", {})

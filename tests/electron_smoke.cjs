@@ -163,6 +163,16 @@ async function run() {
     assert.equal(await evaluate("document.querySelector('.summary-retry').closest('li').querySelector('strong').textContent"), '日报')
     assert.equal(await evaluate("document.querySelector('.summary-retry button').textContent"), '确认补生成')
     assert.ok(await evaluate("document.querySelector('.summary-retry').textContent.includes('密钥认证失败')"))
+    const waitingReports = await evaluate(`[...document.querySelectorAll('.summary-queue')].map(group => ({
+      text: group.textContent, dates: [...group.querySelectorAll('.status-summary-period')].map(row => row.textContent),
+      buttons: group.querySelectorAll('button').length,
+    }))`)
+    assert.equal(waitingReports.length, 1, '同一原因等待的补报应归在一起')
+    const [queue] = waitingReports
+    assert.match(queue.text, /等待生成 · 2 份.*预算.*21\.31.*10\.00.*北京时间/)
+    assert.equal(new Set(queue.dates).size, 2, '两份日报的日期都应在首页可见')
+    assert.ok(queue.dates.every(day => /^\d{4}-\d{2}-\d{2} — \d{4}-\d{2}-\d{2}$/.test(day)))
+    assert.equal(queue.buttons, 0, '已确认任务不用重复点击')
     assert.match(await evaluate("document.querySelector('.summary-retry small').textContent"), /^\d{4}-\d{2}-\d{2} — \d{4}-\d{2}-\d{2}$/)
     assert.equal(await evaluate("document.querySelector('.status-summary').textContent.includes('隔离请求失败示例')"), false)
     await evaluate("document.querySelector('[data-page=logs]').click()")

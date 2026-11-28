@@ -155,7 +155,8 @@ class BackgroundSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.llm.cfg["summary"]["target_chars"] = 9000
         self.fail_get = False
         # 模拟成稿保存失败：API 结果及账单已经持久保存，下一次只完成本地写入。
-        with patch("msgx.config.api_key", return_value="synthetic-key"), patch.object(LLM, "budget_ok", return_value=False):
+        with patch("msgx.config.api_key", return_value="synthetic-key"), \
+                patch.object(LLM, "budget_wait_reason", side_effect=AssertionError("取回已接受的摘要不检查新请求预算")):
             with patch.object(Summarizer, "_write_report", side_effect=OSError("模拟文件写入失败")):
                 with self.assertRaises(OSError):
                     await self.run_daily()

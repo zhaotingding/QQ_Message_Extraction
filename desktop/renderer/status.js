@@ -119,6 +119,9 @@ export function mount(container, app) {
       const next = nextRuns[kind]
       const blocked = failures.filter(job => job.kind === kind && job.state === 'blocked')
         .sort((a, b) => b.end_date.localeCompare(a.end_date))
+      const queued = failures.filter(job => job.kind === kind && job.state === 'pending')
+        .sort((a, b) => a.start_date.localeCompare(b.start_date))
+      const byReason = Map.groupBy(queued, job => job.error || '已入队，等待接收服务处理')
       const latestFailure = blocked.find(job => !item || job.end_date > item.end_date)
       const failureTitle = (job) => ['生成失败', job.start_date + ' — ' + job.end_date, job.error].filter(Boolean).join(' · ')
       const marker = job => el('span', { className: 'summary-failure-light', role: 'img',
@@ -134,6 +137,10 @@ export function mount(container, app) {
         ] : '暂无完成记录'),
         progress && el('small', { 'data-tone': 'pending' }, progress),
         next && el('small', {}, '下次 ' + dateFormat.format(new Date(next))),
+        Array.from(byReason, ([reason, jobs]) => el('div', { className: 'summary-queue' },
+          el('small', { 'data-tone': 'pending' }, `等待生成 · ${jobs.length} 份`),
+          jobs.map(job => el('small', { className: 'status-summary-period' }, job.start_date + ' — ' + job.end_date)),
+          el('small', {}, reason))),
         blocked.map(job => el('div', { className: 'summary-retry', title: failureTitle(job) },
           el('small', { 'data-tone': 'failure' }, job === latestFailure ? null : marker(job),
             job.start_date + ' — ' + job.end_date),
