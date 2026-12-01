@@ -45,6 +45,26 @@ class FakeLLM:
 
 
 class PeriodPartsTests(unittest.TestCase):
+    def test_evidence_shortcuts_and_bars_preserve_measurement_context(self):
+        def document(rows, heading="实测延迟"):
+            data = "".join(f"<tr><td>{name}</td><td>{value}</td></tr>" for name,value in rows)
+            source = (f'<article><h1>进展</h1><section><h2>测试</h2><p>使用相同设备测量。</p><table data-bars="2">'
+                      f'<caption>设备对照</caption><tr><th>设备</th><th>{heading}</th></tr>{data}</table></section>'
+                      '<section><h2>复核</h2><p>等待下一次复测。</p></section></article>')
+            issue = newspaper.prepare(source, "日报", S.md_to_html, set(), lambda _: "")
+            return newspaper.page(issue,"日报","2026.12.01","隔离数据")
+        page = document([("甲","10 ms"),("乙","20 ms")])
+        self.assertEqual(page.count('class="bar-track"'),2)
+        self.assertIn('width:50.00%',page)
+        self.assertIn('href="#evidence-1-2"',page)
+        self.assertIn('id="evidence-1-2"',page)
+        self.assertIn('class="evidence-pair"',page)
+        self.assertNotIn('class="bar-track"',document([("甲","3 ms"),("乙","2 s")]))
+        self.assertNotIn('class="bar-track"',document([("甲","2.1"),("乙","1.9")],"版本"))
+        self.assertEqual(newspaper.reading_layout(page),page)
+        legacy=page.replace("font:17px/1.7","font:19px/1.7",1)
+        self.assertEqual(newspaper.reading_layout(legacy),page)
+
     def test_stock_template_saved_as_text_follows_default_but_personal_edits_survive(self):
         # 1.10.0 的设置页会把这一版默认模板作为完整字符串保存。
         previous = "\n".join((

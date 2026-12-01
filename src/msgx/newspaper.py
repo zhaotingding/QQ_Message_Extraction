@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import html
+import math
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -25,6 +26,12 @@ LAYOUT_RULE = """
 正文、导语、图注和单元格都计入篇幅；优先保留有价值的细节，同一事实写一次。"""
 
 IMAGE_REF = re.compile(r"^【配图 #([1-9][0-9]{0,17})】", re.M)
+
+DENSITY_RULE = """
+导语用一两句指出本期最大的变化。每节第一段直接交代结果。解释条件或争议的文字贴着对应的图表。
+同口径的多个对象用表对读，表承担具体值和单位，正文解释差异；有先后依赖用步骤图，同时存在的选择用分支图。
+若表的一列有至少两个来自材料、同指标同单位的非负实测值，可在 table 上用 data-bars="2" 指定列号（从 1 开始）。
+保留输入条件和单位，版本号、日期、不同任务或量纲的数字只作文字。专题标签用简短名词，标题写结论，避免目录与正文反复说同一句。"""
 
 
 def source_links(blocks):
@@ -111,6 +118,8 @@ class ArticleParser(HTMLParser):
                 elem.value = (values.get("data-topic") or "").strip()
             elif tag == "a":
                 elem.value = (values.get("href") or "").strip()
+            elif tag == "table":
+                elem.value = (values.get("data-bars") or "").strip()
             self.stack[-1].children.append(elem)
             self.stack.append(elem)
 
@@ -133,6 +142,8 @@ class ArticleParser(HTMLParser):
 class Block:
     text: str
     html: str
+    visual: str = ""
+    caption: str = ""
 
 
 @dataclass
@@ -140,6 +151,7 @@ class Story:
     title: str
     topic: str = ""
     blocks: list[Block] = field(default_factory=list)
+    title_new: bool = False
 
 
 @dataclass
@@ -197,20 +209,57 @@ def image_data(path, media_root):
         return ""
 
 
+def comparison_block(caption, rows, bar_column=""):
+    """表中保留原数值；只对作者指定且能共用零点、单位的数值列绘条。"""
+    ratios = {}
+    if re.fullmatch(r"[1-9]\d?", str(bar_column)):
+        col = int(bar_column) - 1
+        numbers, units = {}, set()
+        for i, row in enumerate(rows):
+            if col >= len(row):
+                break
+            if row[col][0] == "th":
+                if re.search(r"版本|日期|编号|型号|\b(?:version|date|id)\b", row[col][1].text, re.I):
+                    break
+                continue
+            match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([^\d\s.,~～—–+-]*)", row[col][1].text.strip())
+            if not match:
+                break
+            value = float(match[1])
+            if not math.isfinite(value):
+                break
+            numbers[i] = value
+            units.add(match[2])
+        else:
+            if len(set(numbers.values())) > 1 and len(units) == 1:
+                maximum = max(numbers.values())
+                scale = 100 if units == {"%"} and maximum <= 100 else maximum
+                ratios = {(i, col): v / scale for i, v in numbers.items()}
+    lines, markup = [], []
+    for i, row in enumerate(rows):
+        cells = []
+        for j, (tag, part) in enumerate(row):
+            ink = part.html
+            if (i, j) in ratios:
+                ink += f'<span class="bar-track" aria-hidden="true"><i style="width:{ratios[i, j]:.2%}"></i></span>'
+            cells.append(f"<{tag}>{ink}</{tag}>")
+        lines.append(" ｜ ".join(part.text.strip() for _, part in row))
+        markup.append("<tr>" + "".join(cells) + "</tr>")
+    head = f"<caption>{html.escape(caption)}</caption>" if caption else ""
+    return Block("\n".join(filter(None, [caption, *lines])),
+                 f'<div class="comparison"><table>{head}{"".join(markup)}</table></div>', "对照表", caption)
+
+
 def _body_block(elem, sources, load_image):
     if elem.tag == "table":
         caption = next((c.text().strip() for c in elem.descendants("caption")), "")
-        rows, lines = [], []
+        rows = []
         for tr in elem.descendants("tr"):
             cells = list(tr.descendants("th", "td"))
             if cells:
-                parts = [_inline(c, sources) for c in cells]
-                lines.append(" ｜ ".join(p.text.strip() for p in parts))
-                rows.append("<tr>" + "".join(f"<{c.tag}>{p.html}</{c.tag}>" for c, p in zip(cells, parts)) + "</tr>")
+                rows.append([(c.tag, _inline(c, sources)) for c in cells])
         if rows:
-            head = f"<caption>{html.escape(caption)}</caption>" if caption else ""
-            return Block("\n".join(filter(None, [caption, *lines])),
-                         f'<div class="comparison"><table>{head}{"".join(rows)}</table></div>')
+            return comparison_block(caption, rows, elem.value)
     if elem.tag in ("figure", "ul", "ol"):
         caption = next((c.text().strip() for c in elem.descendants("figcaption")), "")
         pic = next(elem.descendants("img"), None)
@@ -219,7 +268,7 @@ def _body_block(elem, sources, load_image):
             if data:
                 label = caption or "材料配图"
                 return Block(f"【配图 #{pic.value}】{label}", f'<figure><img src="{data}" alt="{html.escape(label)}">'
-                             f'<figcaption>{html.escape(label)}</figcaption></figure>')
+                             f'<figcaption>{html.escape(label)}</figcaption></figure>', "配图", label)
         listing = elem if elem.tag in ("ul", "ol") else next(elem.descendants("ul", "ol"), None)
         if listing:
             items = [_inline(li, sources) for li in listing.descendants("li")]
@@ -229,7 +278,8 @@ def _body_block(elem, sources, load_image):
                 head = f"<figcaption>{html.escape(caption)}</figcaption>" if caption else ""
                 css = ' class="diagram"' if elem.tag == "figure" else ""
                 return Block("\n".join(filter(None, [caption, *steps])),
-                             f"<figure{css}>{head}<{listing.tag}>{group}</{listing.tag}></figure>")
+                             f"<figure{css}>{head}<{listing.tag}>{group}</{listing.tag}></figure>",
+                             ("步骤图" if listing.tag == "ol" else "分支图") if css else "", caption)
     part = _inline(elem, sources)
     tag = "h3" if elem.tag == "h3" else "p"
     return Block(part.text.strip(), f"<{tag}>{part.html.strip()}</{tag}>")
@@ -315,25 +365,35 @@ STYLE = """
 *{box-sizing:border-box}html{scroll-behavior:smooth;color-scheme:light dark}
 :root{--paper:#faf8f1;--ink:#202821;--muted:#526052;--rule:#b8c4b4;--accent:#185741;--wash:#e9efe4}
 body{margin:0;background:var(--paper);color:var(--ink);font:17px/1.7 "Segoe UI","Microsoft YaHei",sans-serif}
-main{max-width:1140px;margin:0 auto;padding:clamp(18px,4vw,58px)}
+main{max-width:1340px;margin:0 auto;padding:clamp(16px,2.6vw,36px)}
 .mast{display:flex;align-items:baseline;justify-content:space-between;gap:1em;border-block:4px double var(--ink);
  padding:.35em 0;font-weight:700;color:var(--accent)}.mast time{font-weight:500;font-variant-numeric:tabular-nums}
 h1,h2,h3{font-family:Georgia,"Noto Serif CJK SC","Songti SC",SimSun,serif;line-height:1.3;text-wrap:balance}
-h1{font-size:clamp(32px,4.2vw,50px);margin:.48em 0 .22em;letter-spacing:-.025em}
-h2{font-size:clamp(23px,2.6vw,32px);margin:.45em 0}h3{font-size:1.16em}
+h1{font-size:clamp(28px,3.3vw,43px);margin:.38em 0 .18em;letter-spacing:-.025em}
+h2{font-size:clamp(21px,2vw,28px);margin:.45em 0}h3{font-size:1.12em}
 .meta,figcaption{color:var(--muted);font-size:.88em}.meta{margin-bottom:1.4em}
-.lead{font-size:clamp(18px,2.1vw,23px);max-width:48em}.lead p{margin:.55em 0}
+.lead{font-size:clamp(17px,1.5vw,20px);max-width:62em}.lead p{margin:.42em 0}
 p{margin:.6em 0 1em}a{color:var(--accent);text-underline-offset:.2em;overflow-wrap:anywhere}a:focus-visible{outline:3px solid currentColor;outline-offset:3px}
 .map{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;
- padding:22px clamp(16px,3vw,32px);margin:1.5em 0 2em;background:var(--wash)}
+ padding:12px clamp(12px,2vw,22px);margin:.9em 0 1.25em;background:var(--wash)}
 .map h2{font-family:inherit;font-size:1em;margin:0;padding:.35em .7em;background:var(--accent);color:var(--paper)}
 .map ul{list-style:none;margin:0 0 0 1em;padding:0 0 0 1.2em;border-left:2px solid var(--accent);display:grid;gap:.7em;position:relative}
 .map ul:before{content:"";position:absolute;top:50%;left:-1.1em;width:1.1em;border-top:2px solid var(--accent)}
 .map li{position:relative}.map li:before{content:"";position:absolute;left:-1.2em;top:50%;width:.9em;border-top:1px solid var(--accent)}
 .map a{font-weight:650;text-decoration:none}.map a:hover{text-decoration:underline}.map .topic{color:var(--muted);font-size:.84em;margin-right:.7em}
+.map .topic{display:block}.map a{display:block;line-height:1.45}
+.map .evidence-links{display:flex;gap:.8em;flex-wrap:wrap}.map .evidence-links a{font-size:.82em;font-weight:500;text-decoration:underline}
+.visual-block{min-width:0;scroll-margin-top:.75em}
+@media(min-width:880px){.map ul{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:1.8em}.map li:before{width:.65em;left:-.9em}}
 .stories{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 36px;align-items:start}
 .story{min-width:0;scroll-margin-top:1em;border-top:2px solid var(--ink);overflow-wrap:anywhere}
-.story:first-child,.story:only-child{grid-column:1/-1}.story:first-child>p{max-width:52em}
+.story:only-child,.story:has(.comparison),.story:has(.diagram){grid-column:1/-1}
+.story{container-type:inline-size}.story>p{max-width:60em}
+.evidence-pair{display:grid;gap:0}.evidence-pair>*{min-width:0}
+@container(min-width:54rem){.evidence-pair{grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:1.5em;align-items:start}.evidence-pair :is(figure,.comparison){margin-top:.5em}}
+.bar-track{display:block;width:100%;min-width:3em;height:4px;background:var(--rule);margin:.25em 0}.bar-track i{display:block;height:100%;background:var(--accent)}
+.revision-new{color:var(--accent);font-weight:650;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:.22em}
+.updated-visual{border-inline-start:3px solid var(--accent);padding-inline-start:.7em}
 figure,.comparison{margin:1.1em 0 1.4em}figure img{display:block;width:auto;max-width:100%;max-height:540px;object-fit:contain;border:1px solid var(--rule)}
 figcaption{margin:.35em 0}.diagram{border-block:1px solid var(--rule);padding:.5em 0}
 .diagram figcaption,caption{font-weight:700;color:var(--accent);text-align:left}
@@ -347,9 +407,22 @@ th{background:var(--wash);color:var(--accent)}blockquote,.ref{border-left:3px so
 @media(max-width:720px){.stories{display:block}.story{margin-top:1.5em}main{padding:18px}body{font-size:16px}.mast{font-size:.9em}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 @media print{:root{color-scheme:light;--paper:white;--ink:black;--muted:#444;--rule:#aaa;--wash:#eee;--accent:#154b38}
-body{font-size:11pt}main{padding:0;max-width:none}.stories{display:block}.map{padding:8pt}.story{margin-top:14pt}
+body{font-size:11pt}main{padding:0;max-width:none}.stories,.evidence-pair{display:block}.map{padding:8pt}.story{margin-top:14pt;container-type:normal}
 figure,tr,h1,h2,h3{break-inside:avoid}h2,h3{break-after:avoid}.comparison{overflow:visible}}
 """
+
+
+def reading_layout(document):
+    """阅读已有技术报时更新排版样式，完整保留原文、图像、锚点及表格。"""
+    head, boundary, body = document.partition("</head>")
+    if (not boundary or '<div class="mast"><span>技术观察 · ' not in body
+            or '<div class="stories">' not in body or "<style>" not in head):
+        return document
+    begin, _, tail = head.partition("<style>")
+    previous, closed, end = tail.partition("</style>")
+    if not closed or not previous.lstrip().startswith("*{box-sizing:border-box}html{scroll-behavior:smooth;"):
+        return document
+    return begin + "<style>" + STYLE + closed + end + boundary + body
 
 
 def page(issue, label, date_label, meta):
@@ -357,9 +430,30 @@ def page(issue, label, date_label, meta):
     for index, story in enumerate(issue.stories, 1):
         title = html.escape(story.title)
         topic = f'<span class="topic">{html.escape(story.topic)}</span>' if story.topic and story.topic != story.title else ""
-        links.append(f'<li><a href="#story-{index}">{topic}{title}</a></li>')
-        body = "".join(b.html for b in story.blocks)
-        stories.append(f'<section class="story" id="story-{index}"><h2><strong>{title}</strong></h2>{body}</section>')
+        fragments, jumps = [], []
+        for number, block in enumerate(story.blocks, 1):
+            if not block.visual:
+                fragments.append(block.html)
+                continue
+            target = f"evidence-{index}-{number}"
+            hint = html.escape(block.caption or block.visual, quote=True)
+            jumps.append(f'<a href="#{target}" title="{hint}" aria-label="{html.escape(block.visual)}：{hint}">{html.escape(block.visual)}</a>')
+            fragments.append(f'<div id="{target}" class="visual-block">{block.html}</div>')
+        shortcuts = '<span class="evidence-links">' + "".join(jumps) + '</span>' if jumps else ""
+        links.append(f'<li><a href="#story-{index}">{topic}{title}</a>{shortcuts}</li>')
+        # 只配对相邻的解释和证据，保持手机单栏及朗读时的原始顺序。
+        body = []
+        i = 0
+        while i < len(story.blocks):
+            fragment = fragments[i]
+            if fragment.startswith("<p>") and i + 1 < len(story.blocks) and story.blocks[i+1].visual:
+                body.append('<div class="evidence-pair">' + fragment + fragments[i+1] + '</div>')
+                i += 2
+            else:
+                body.append(fragment)
+                i += 1
+        heading = f'<strong class="revision-new">{title}</strong>' if story.title_new else f"<strong>{title}</strong>"
+        stories.append(f'<section class="story" id="story-{index}"><h2>{heading}</h2>{"".join(body)}</section>')
     guide = ('<nav class="map" aria-label="主线导图"><h2>本期主线</h2><ul>' + "".join(links) + "</ul></nav>"
              if len(links) > 1 else "")
     title = html.escape(issue.title)
