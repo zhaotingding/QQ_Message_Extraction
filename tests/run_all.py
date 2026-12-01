@@ -1,4 +1,4 @@
-"""一键运行全部测试。
+"""运行 Python 回归套件，含旧 Tk 对照界面。产品窗口由 electron_smoke.cjs 单独验收。
 
 用法（在项目根目录）：
     conda run -n msgx --no-capture-output python -s tests\\run_all.py
@@ -51,7 +51,8 @@ SUITES = [
     ("媒体校验", "test_media.py"),
     ("群列表属主", "test_groups.py"),
     ("当日群活跃度与群筛选", "test_group_activity.py"),
-    ("实时消息详情与筛选界面", "test_realtime_gui.py"),
+    ("Electron 消息首屏读取与组合筛选", "test_message_list_view.py"),
+    ("旧 Tk 实时消息详情与筛选界面", "test_realtime_gui.py"),
     ("关键词消息与只读历史检索", "test_message_keywords.py"),
     ("无额外推理与过滤链路", "test_pipeline.py"),
     ("服务生命周期", "test_service.py"),
@@ -60,8 +61,8 @@ SUITES = [
     ("断线原因与重连", "test_connection.py"),
     ("二维码刷新与协议恢复", "test_login.py"),
     ("手动强制重启与进程隔离", "test_napcat_restart.py"),
-    ("界面构建", "test_gui.py"),
-    ("界面操作反馈", "test_gui_feedback.py"),
+    ("旧 Tk 界面构建", "test_gui.py"),
+    ("旧 Tk 界面操作反馈", "test_gui_feedback.py"),
     ("Windows 图标实际像素", "test_icon_windows.py"),
     ("与我相关的消息", "test_related_messages.py"),
 ]

@@ -30,6 +30,7 @@ class FeedbackTests(unittest.TestCase):
         cfg["onebot"].update(http_port=1, ws_port=1)  # 偶发刷新也不会访问已运行的接收服务。
         Store(cfg["app"]["db_path"]).close()
         self.root = tk.Tk()
+        self.root.withdraw()  # 状态、保存和失败反馈在隐藏窗口即可验证。
         self.addCleanup(self.close_root)
         self.patches = ExitStack()
         self.addCleanup(self.patches.close)
@@ -517,6 +518,7 @@ class FeedbackTests(unittest.TestCase):
     def test_status_remains_visible_at_minimum_size_and_api_feedback_near_button(self):
         app = self.app
         self.root.geometry("820x560")
+        self.root.deiconify()  # 这个用例需要实际布局，检查控件可见性与位置。
         app.status.set("保存失败：" + "说明内容" * 40)
         self.root.update()
         self.assertTrue(app.status_label.winfo_ismapped())

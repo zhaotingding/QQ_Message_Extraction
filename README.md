@@ -321,7 +321,7 @@ conda run -n msgx --no-capture-output node tests/electron_smoke.cjs
 conda run -n msgx --no-capture-output python -s tests\run_all.py
 ```
 
-套件清单由 [tests/run_all.py](tests/run_all.py) 维护，使用隔离数据与模拟 API。
+Python 套件使用隔离数据与模拟 API，包含共享业务、桌面桥接和 `--legacy-tk` 兼容检查。修改当前桌面页面时运行上面的 Electron 窗口验收，修改报告版式时用浏览器打开成品 HTML。[Python 套件清单](tests/run_all.py)
 真实凭据实写测试默认跳过。文档修改不需要反复执行全部业务测试；
 代码修改先运行相关测试，再按影响范围决定是否完整回归。
 
