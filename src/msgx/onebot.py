@@ -319,7 +319,8 @@ async def _topic_update(request: web.Request) -> web.Response:
         body = await request.json()
         if not isinstance(body, dict) or not isinstance(body.get("name"), str):
             raise ValueError("请填写主题名称")
-        result = request.app["pipe"].topics.request(body["name"], confirmed=body.get("confirmed"), repeat=body.get("repeat"))
+        result = request.app["pipe"].topics.request(body["name"], confirmed=body.get("confirmed"),
+            repeat=body.get("repeat"), keywords=body.get("keywords"), rebuild=body.get("rebuild") is True)
         return web.json_response({"ok": True, **result})
     except (ValueError, RuntimeError) as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=409)

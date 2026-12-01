@@ -38,6 +38,7 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
         self.summarizer = Summarizer(self.cfg, self.store, self.llm)
         from .topic_reports import TopicReports
         self.topics = TopicReports(self.store, self.llm)
+        self.topics.recover_interrupted()
 
         # 老库的历史金额回填（幂等、一次性）。放在这里而不是 start()：`msgx stats`
         # 这类只读命令不会调 start()，但同样要显示「累计花费」，所以两条路都得走到。
