@@ -37,6 +37,10 @@ class MessageStore:
         空名与空属主都**不覆盖**已有值：群名可能一时拿不到（待配置补全），
         属主可能在拿不到 get_login_info 时未知 —— 都不能因此把已知信息抹掉。
         """
+        with self.conn:
+            self._write_group(group_id, name, bot_uin)
+
+    def _write_group(self, group_id, name, bot_uin):
         self.conn.execute(
             "INSERT INTO groups(id, name, added_at, bot_uin) VALUES(?,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET "
@@ -46,7 +50,6 @@ class MessageStore:
         )
         if bot_uin:
             self.conn.execute("INSERT OR IGNORE INTO group_accounts VALUES(?,?)", (group_id, bot_uin))
-        self.conn.commit()
 
     def group_names(self) -> dict:
         return {r["id"]: r["name"] for r in self.conn.execute("SELECT id, name FROM groups")}
@@ -75,15 +78,47 @@ class MessageStore:
             " (SELECT COUNT(*) FROM messages m WHERE m.group_id=g.id)"
             f" FROM groups g WHERE {scope} ORDER BY g.id", params)]
 
-    def sync_account_groups(self, account: str, keep_ids: set[str]) -> None:
-        """成功同步成员列表；退群仅影响当前选择，不删除历史消息或成稿。"""
+    def sync_account_groups(self, account: str, keep_ids: set[str] | dict[str, str], *, observed_at=None) -> bool:
+        """将一次完整成员列表和该账号新增的离群标记一起发布。"""
         if not str(account).strip():
             raise ValueError("同步群列表需要明确的当前账号")
         ids = sorted({str(gid) for gid in keep_ids if str(gid)})  # 空列表表示已确认当前没有群。
-        self.conn.execute("INSERT INTO account_group_snapshots(account,group_ids,updated_at) VALUES(?,?,?)"
-                          " ON CONFLICT(account) DO UPDATE SET group_ids=excluded.group_ids,updated_at=excluded.updated_at",
-                          (str(account), json.dumps(ids), time.time()))
-        self.conn.commit()
+        names = keep_ids if isinstance(keep_ids, dict) else {}
+        stamp = time.time() if observed_at is None else observed_at
+        with self.conn:
+            if not self.conn.in_transaction:
+                self.conn.execute("BEGIN IMMEDIATE")
+            snapshot = self.conn.execute("SELECT group_ids,updated_at FROM account_group_snapshots WHERE account=?", (account,)).fetchone()
+            newer_exit = self.conn.execute("SELECT 1 FROM group_departures WHERE account=? AND left_at>? LIMIT 1", (account, stamp)).fetchone()
+            if newer_exit or (snapshot and snapshot["updated_at"] > stamp):
+                return False
+            known = {r[0] for r in self.conn.execute("SELECT group_id FROM group_accounts WHERE account=?", (account,))}
+            if snapshot:
+                known.update(json.loads(snapshot["group_ids"]))
+            removed = known.difference(ids)
+            self._save_departure_cutoffs(account, removed, stamp)
+            self.conn.executemany("DELETE FROM group_accounts WHERE account=? AND group_id=?", [(account, g) for g in removed])
+            for gid in ids:
+                self._write_group(gid, names.get(gid, ""), account)
+            self.conn.execute("INSERT INTO account_group_snapshots(account,group_ids,updated_at) VALUES(?,?,?)"
+                              " ON CONFLICT(account) DO UPDATE SET group_ids=excluded.group_ids,updated_at=excluded.updated_at",
+                              (account, json.dumps(ids), stamp))
+        return True
+
+    def departed_group_choices(self, account: str) -> list:
+        """只列本账号已有离群证据且尚未重新入群的记录。旧库在首次完整同步时补记。"""
+        if not account or not self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='group_departures'").fetchone():
+            return []
+        current = ""
+        params = [account]
+        if getattr(self, "_has_current_group_snapshots", True):
+            current = (" AND d.group_id NOT IN (SELECT value FROM json_each("
+                       "(SELECT group_ids FROM account_group_snapshots WHERE account=?)))")
+            params.append(account)
+        rows = self.conn.execute("SELECT d.group_id,COALESCE(g.name,'') AS group_name FROM group_departures d "
+                                 "LEFT JOIN groups g ON g.id=d.group_id WHERE d.account=?" + current +
+                                 " ORDER BY group_name,d.group_id", params)
+        return [{**dict(row), "departed": True} for row in rows]
 
     def message_group_choices(self, account: str, watch_groups) -> list:
         """消息筛选只需群资料和成员快照。"""
@@ -295,12 +330,13 @@ class MessageStore:
             (image_id, start, end)).fetchone()
         return row[0] if row else ""
 
-    def pending_images(self, limit: int = 200) -> list:
+    def pending_images(self, limit: int = 200, *, account: str = "") -> list:
         sender_sql, sender_params = self._sender_condition("m.")
         return list(self.conn.execute(
             "SELECT i.* FROM message_images i JOIN messages m ON m.id=i.message_row"
             " WHERE i.media_state='pending' AND i.image_url<>''"
-            f" AND {sender_sql} ORDER BY i.id LIMIT ?", (*sender_params, limit),
+            " AND NOT EXISTS (SELECT 1 FROM group_departures d WHERE d.account=? AND d.group_id=m.group_id AND d.left_at>=m.ts)"
+            f" AND {sender_sql} ORDER BY i.id LIMIT ?", (account, *sender_params, limit),
         ))
 
     def find_image_by_hash(self, media_hash: str):
@@ -413,7 +449,7 @@ class MessageStore:
     def recent_messages(self, limit: int = 60, images_only: bool = False, group_id: str = "",
                         account: str = "", related_only: bool = False,
                         keyword_rules: tuple | None = None, offset: int = 0, row_ids=None, sender_id: str = "",
-                        before: tuple[float, int] | None = None) -> list:
+                        before: tuple[float, int] | None = None, received_by: str = "") -> list:
         """最近入库的消息（倒序）。带群名与图片处理状态，供界面直接展示。"""
         keyword_sql = ""
         if keyword_rules is not None:
@@ -430,6 +466,10 @@ class MessageStore:
         identities = tuple(value for value in (group_id, sender_id) if value)
         # 以最后一条消息定位下一页，同秒消息再按主键区分。新入库消息不会挤动已翻过的边界。
         page_sql = " AND (m.ts,m.id)<(?,?)" if before is not None else ""
+        # 入库时尚无账号标识的老消息也能在本群查到；已知仅由另一账号接收的消息不混入。
+        receipt_sql = (" AND (m.received_by=? OR EXISTS(SELECT 1 FROM message_receipts r WHERE r.message_row=m.id AND r.account=?)"
+                       " OR (COALESCE(m.received_by,'')='' AND NOT EXISTS(SELECT 1 FROM message_receipts r "
+                       "WHERE r.message_row=m.id AND r.account<>'')))") if received_by else ""
         id_sql, id_params = "", ()
         if row_ids is not None:
             id_params = tuple(int(value) for value in row_ids)
@@ -452,9 +492,9 @@ class MessageStore:
                 " WHERE (?=0 OR EXISTS (SELECT 1 FROM message_images i WHERE i.message_row=m.id))"
                 " AND (?=0 OR (relation<>'' AND m.at_all=0))"
                 f" AND {sender_sql}"
-                + identity_sql + keyword_sql + id_sql + page_sql + " ORDER BY m.ts DESC, m.id DESC LIMIT ? OFFSET ?",
+                + identity_sql + keyword_sql + id_sql + page_sql + receipt_sql + " ORDER BY m.ts DESC, m.id DESC LIMIT ? OFFSET ?",
                 (account, account, account, account, account, int(images_only),
-                 int(related_only), *sender_params, *identities, *id_params, *(before or ()), limit, offset),
+                 int(related_only), *sender_params, *identities, *id_params, *(before or ()), *((received_by, received_by) if received_by else ()), limit, offset),
             )
         )
         if not rows:

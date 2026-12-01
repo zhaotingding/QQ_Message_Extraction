@@ -15,7 +15,7 @@
 
 | 触发任务 | Skill |
 | --- | --- |
-| 群发二次确认、发送间隔与停止、逐群结果、退群清理 | [msgx-group-operations](.agents/skills/msgx-group-operations/SKILL.md) |
+| 群发二次确认、发送间隔与停止、逐群结果、退群与历史留存 | [msgx-group-operations](.agents/skills/msgx-group-operations/SKILL.md) |
 | 测试隔离、Electron／旧 Tk 验收、精简或迁移测试用例 | [msgx-maintenance](.agents/skills/msgx-maintenance/SKILL.md) |
 | 设置子页独立保存、YAML 覆盖、API 档案与凭据 | [msgx-config-credentials](.agents/skills/msgx-config-credentials/SKILL.md) |
 | 图片本地初筛、独立图片 API、自动分析限额及语义入库 | [msgx-image-analysis](.agents/skills/msgx-image-analysis/SKILL.md) |

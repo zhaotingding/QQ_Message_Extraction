@@ -79,9 +79,7 @@ class GroupActions:
             gid = str(body.get("group_id", ""))
             if gid not in members or (watch and gid not in watch):
                 raise ValueError("该群不属于当前账号的统计范围")
-            member = await self.pipe.call_action("get_group_member_info", {"group_id": int(gid), "user_id": int(account), "no_cache": True}, connection=connection)
-            if not isinstance(member, dict) or member.get("role") not in ("member", "admin"):
-                raise ValueError("无法确认退群权限；群主请先在 QQ 中转让群主，程序不会解散群")
+            await self._check_leave_role(gid, account, connection)
             ids, text = [gid], ""
         if not ids:
             raise ValueError("当前没有可发送的已统计群，未创建发送任务")
@@ -97,8 +95,18 @@ class GroupActions:
             preview["interval_seconds"] = interval
         if kind == "leave":
             preview["message_count"] = self.pipe.store.group_message_count(ids[0])
+            preview["history_policy"] = "retain"
         self.previews = {token: preview}  # 新预览使旧确认失效，不累计可重放的发送草稿。
         return {key: value for key, value in preview.items() if key not in ("connection", "watch")}
+
+    async def _check_leave_role(self, gid, account, connection):
+        member = await self.pipe.call_action("get_group_member_info",
+            {"group_id": int(gid), "user_id": int(account), "no_cache": True}, connection=connection)
+        role = member.get("role") if isinstance(member, dict) else None
+        if role == "owner":
+            raise ValueError("当前账号是群主，请先在 QQ 转让群主后再退出")
+        if role not in ("member", "admin"):
+            raise ValueError("协议端未返回可核对的群成员身份，请检查连接后重试")
 
     async def _validate(self, preview):
         account, watch = self._scope()
@@ -163,13 +171,21 @@ class GroupActions:
     @staticmethod
     def _summarize(kind: str, groups) -> tuple[str, str]:
         """把逐群结果压成一句结论：界面只显示计数，具体原因留在逐群表格里。"""
-        ok = sum(group["state"] in ("sent", "cleaned") for group in groups)
+        if kind == "leave":
+            state = groups[0]["state"]
+            if state == "departed":
+                return "completed", "已退出该群，历史消息已保留"
+            if state == "unknown":
+                return "stopped", "QQ 退群结果未确认，请同步群列表或在 QQ 核对；本程序不会自动重复退群"
+            if state == "left":
+                return "stopped", "QQ 已确认退出，本地标记待恢复，历史消息保留"
+            return "stopped", "本次退群未完成，历史消息保留"
+        ok = sum(group["state"] == "sent" for group in groups)
         failed = sum(group["state"] == "failed" for group in groups)
         unknown = sum(group["state"] == "unknown" for group in groups)
         skipped = len(groups) - ok - failed - unknown
         if ok == len(groups):
-            return "completed", ("群发完成，全部目标群已返回消息 ID" if kind == "broadcast"
-                                 else "退群及消息清理完成；已生成摘要保留")
+            return "completed", "群发完成，全部目标群已返回消息 ID"
         bits = [f"成功 {ok} 个"]
         for count, label in ((failed, "明确失败"), (unknown, "结果未知"), (skipped, "未发送")):
             if count:
@@ -188,15 +204,18 @@ class GroupActions:
                     reason = "已停止后续群；已提交的消息不会撤回"
                     break
                 await self._validate(preview)  # 每群发送前重新验证配置、身份和冻结名单。
+                gid = group["group_id"]
+                if preview["kind"] == "leave":
+                    await self._check_leave_role(gid, preview["account"], preview["connection"])
                 if self.stop_wait.is_set():
                     reason = "已停止后续群；本次核对结束后未提交新消息"
                     break  # 用户可能在等待群列表响应期间取消，发送前必须再次检查。
-                gid = group["group_id"]
                 if preview["kind"] == "leave":
                     blocked.add(gid)
-                    image_ids = {row[0] for row in self.pipe.store.conn.execute(
-                        "SELECT i.id FROM message_images i JOIN messages m ON m.id=i.message_row WHERE m.group_id=?", (gid,))}
-                    if image_ids & (self.pipe.media._processing_images | self.pipe.media._vision_running):
+                    active_images = self.pipe.media._processing_images | self.pipe.media._vision_running
+                    if active_images and self.pipe.store.conn.execute(
+                            "SELECT 1 FROM message_images i JOIN messages m ON m.id=i.message_row WHERE m.group_id=?"
+                            f" AND i.id IN ({','.join('?' for _ in active_images)}) LIMIT 1", (gid, *active_images)).fetchone():
                         raise ValueError("该群图片仍在处理，请完成后重新确认退群；本次未退群")
                 group["state"] = "sending"
                 self.pipe.store.save_group_job(job)  # 明确记录提交边界，未知结果不能当作失败重试。
@@ -214,12 +233,12 @@ class GroupActions:
                         group.update(state="sent", message_id=str(data["message_id"]))
                 else:
                     await self.pipe.call_action("set_group_leave", {"group_id": int(gid), "is_dismiss": False}, timeout=20, connection=preview["connection"])
-                    group.update(state="left", note="协议已确认退群，本地清理待完成")
-                    self.pipe.store.save_group_job(job)  # 本地清理失败也不能让用户再次调用退群。
-                    result = self.pipe.store.clear_departed_group(preview["account"], gid)
-                    self.pipe.departed_groups[gid] = result["left_at"]
+                    group.update(state="left", confirmed_at=time.time(), note="QQ 已确认退出，正在保存本地标记")
+                    self.pipe.store.save_group_job(job)  # 标记落盘中断后只恢复本地步骤。
+                    self.pipe.departed_groups[gid] = self.pipe.store.mark_group_departed(
+                        preview["account"], gid, left_at=group["confirmed_at"], name=group["group_name"])
                     self.pipe.activity_revision = getattr(self.pipe, "activity_revision", 0)+1
-                    group.update(state="cleaned", **result, note="已退群并清理消息，摘要保留")
+                    group.update(state="departed", note="已退出，历史消息保留")
                 self.pipe.store.save_group_job(job)
                 if index+1 < len(job["groups"]):
                     # 仅在两次发送之间等待，停止操作可立即唤醒等待中的任务。

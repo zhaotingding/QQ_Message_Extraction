@@ -15,7 +15,7 @@ from .prefs import skip_reason
 from .store import Store
 from .summarize import Summarizer
 
-from .protocol_session import ProtocolSession
+from .protocol_session import ProtocolSession, self_membership_notice
 from .billing_coordinator import BillingCoordinator
 from .summary_scheduler import SummaryScheduler
 from .time_rules import BEIJING as SHANGHAI
@@ -53,8 +53,8 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
         self._tasks: list[asyncio.Task] = []
         self._init_protocol_session()
         from .group_actions import GroupActions
-        self.departed_groups = self.store.departure_cutoffs(self.target_account)
         self.group_actions = GroupActions(self, prefs_path=os.environ.get("MSGX_PREFS"))
+        self.departed_groups = self.store.departure_cutoffs(self.target_account)
         self._init_billing_coordinator()
         self._init_summary_scheduler()
         self.started_at = time.time()
@@ -150,12 +150,17 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
         # 它把 self_id 填成 0 —— 若不设防，探针会把群属主写成 "0"。
         if self_id.isdigit() and self_id != "0" and self.bot_uin != self_id:
             self.bot_uin = self_id
+        if self_membership_notice(event):
+            self.request_group_refresh()
+            return {"ok": True, "reason": "正在核对当前账号的群成员列表"}
         msg: Msg | None = parse_onebot_event(event, self_id, {self_id})
         if msg is None:
             self.counters["skipped"] += 1
             return {"ok": False, "reason": "非群消息或空消息"}
 
-        if msg.ts <= self.departed_groups.get(msg.group_id, -1):
+        cutoff = (self.departed_groups.get(msg.group_id, -1) if self.target_account
+                  else self.store.departure_cutoff(self_id, msg.group_id))
+        if msg.ts <= cutoff:
             self.counters["skipped"] += 1
             return {"ok": False, "reason": "已确认退群的旧消息，未重新入库"}
 

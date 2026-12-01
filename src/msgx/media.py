@@ -220,7 +220,8 @@ class MediaWorker:
 
     async def process_pending(self, limit: int = 15) -> list[int]:
         """处理待办图片，返回已完成处理的 messages.id 列表。"""
-        rows = self.store.pending_images(limit)
+        account = str(self.cfg.get("napcat", {}).get("account") or "")
+        rows = self.store.pending_images(limit, account=account)
         if not rows:
             return []
         done: list[int] = []
@@ -231,8 +232,9 @@ class MediaWorker:
                     await asyncio.sleep(gap)
                 self._last_start = time.monotonic()
                 parent = self.store.get_message(int(row["message_row"]))
-                if parent is None or parent["group_id"] in self.blocked_groups:
-                    continue  # 已取出的旧待办不能在退群清理后再次下载。
+                if (parent is None or parent["group_id"] in self.blocked_groups
+                        or (account and parent["ts"] <= self.store.departure_cutoff(account, parent["group_id"]))):
+                    continue  # 等待限速期间可能刚刚退群，旧待办仍保留在库中。
                 self._processing_images.add(int(row["id"]))
                 try:
                     await self._process_image(row)

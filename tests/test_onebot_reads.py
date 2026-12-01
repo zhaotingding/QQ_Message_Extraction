@@ -64,7 +64,7 @@ class ReadOwnershipTests(unittest.IsolatedAsyncioTestCase):
         cfg["llm"]["enabled"] = False
         pipe = Pipeline(cfg)
         cancelled = asyncio.Event()
-        async def refresh():
+        async def refresh(connection=None):
             try:
                 await asyncio.Event().wait()
             finally:

@@ -19,6 +19,13 @@ class ActionRejected(RuntimeError):
     """协议明确返回失败；与超时导致的结果未知分别展示。"""
 
 
+def self_membership_notice(event: dict) -> bool:
+    account = str(event.get("self_id") or "")
+    return (event.get("post_type") == "notice" and event.get("notice_type") in ("group_decrease", "group_increase")
+            and account.isascii() and account.isdigit() and account != "0"
+            and str(event.get("user_id")) == account and bool(event.get("group_id")))
+
+
 def reject_text(resp: dict) -> str:
     """把协议端失败响应压成一行短句：界面只留 retcode 与首句原因，完整结构进日志。"""
     text = ""
@@ -36,7 +43,7 @@ class ProtocolSession:
         self.ws_conns.add(ws)
         self.ws_online[ws] = None
         self.ws_addresses[ws] = peer
-        self.on_peer_connected()
+        self.on_peer_connected(ws)
 
     def note_ws_online(self, ws, online: bool) -> None:
         self.ws_online[ws] = online
@@ -114,30 +121,35 @@ class ProtocolSession:
         return resp.get("data")
 
 
-    async def refresh_group_names(self, prune: bool = False) -> dict:
-        """从协议端拉群列表，把真实群名 + **属主账号**写进 groups 表。
-
-        groups 表的 name 此前只能靠 watch.names 手填，没人填就永远是
-        「(未命名) 754842541」—— NapCat 就在线上，没理由不去问它。
-
-        ``prune=True`` 时顺手删掉「不属于当前账号且没有消息」的群 —— 那就是
-        「只关注目前已登录账号的群」。默认 False：自动同步路径不能有副作用，
-        删数据必须由用户显式点一下（界面的「只保留当前账号的群」）。
-        """
-        uin = await self.login_uin()
+    async def refresh_group_names(self, prune: bool = False, *, connection=None) -> dict:
+        """在同一连接上核对登录账号和完整群列表，原子更新该账号的成员关系。"""
+        observed_at = time.time()
+        if connection is None:
+            connection = next((ws for ws in self.ws_conns if not ws.closed), None)
+        if connection is None:
+            raise RuntimeError("协议端未连接，保留上次群成员状态")
+        info = await self.call_action("get_login_info", {}, 5.0, connection=connection)
+        uin = str(info.get("user_id") or "") if isinstance(info, dict) else ""
+        if not uin.isascii() or not uin.isdigit() or int(uin) <= 0:
+            raise RuntimeError("未取得当前登录 QQ，保留上次群成员状态")
         if self.target_account and uin != self.target_account:
             raise RuntimeError("协议端登录账号与设置的目标 QQ 不一致，请核对账号")
-        data = await self.call_action("get_group_list", {}, 8.0)
-        if not isinstance(data, list) or not uin:
+        data = await self.call_action("get_group_list", {"no_cache": True}, 8.0, connection=connection)
+        if connection.closed or connection not in self.ws_conns or not isinstance(data, list):
             raise RuntimeError("未取得当前账号的完整群列表，保留原有群归属")
-        keep: set[str] = set()
-        for g in data or []:
-            gid = str((g or {}).get("group_id") or "")
-            if gid:
-                keep.add(gid)
-                self.store.upsert_group(gid, str((g or {}).get("group_name") or ""), uin)
-        log.info("已从协议端拉取群列表：%d 个群（账号 %s）", len(keep), uin or "未知")
-        self.store.sync_account_groups(uin, keep)  # 成功的空列表也有效；退群只影响当前显示，历史仍保留。
+        names = {}
+        for group in data:
+            gid = str(group.get("group_id") or "") if isinstance(group, dict) else ""
+            if not gid.isascii() or not gid.isdigit() or int(gid) <= 0:
+                raise RuntimeError("协议群列表含无效条目，保留上次成员状态")
+            names[gid] = str(group.get("group_name") or "")
+        if not self.store.sync_account_groups(uin, names, observed_at=observed_at):
+            raise RuntimeError("已收到更新的成员状态，本次较早的群列表已忽略")
+        self.bot_uin = uin
+        keep = set(names)
+        if uin == self.target_account:
+            self.departed_groups = self.store.departure_cutoffs(uin)
+        log.info("已从协议端拉取群列表：%d 个群（账号 %s）", len(keep), uin)
         self.activity_revision += 1  # 群成员范围改变后不能复用旧活跃榜。
         out = {"count": len(keep), "uin": uin, "deleted": [], "protected": []}
         if prune and keep:
@@ -149,20 +161,7 @@ class ProtocolSession:
         return out
 
 
-    async def login_uin(self) -> str:
-        """当前协议端登录的 QQ 号（拿不到返回空串，绝不猜）。"""
-        if self.bot_uin:
-            return self.bot_uin
-        try:
-            info = await self.call_action("get_login_info", {}, 5.0)
-            self.bot_uin = str((info or {}).get("user_id") or "")
-        except Exception as e:  # noqa: BLE001
-            log.debug("取 get_login_info 失败（群属主将留空）: %s", e)
-            self.bot_uin = ""
-        return self.bot_uin
-
-
-    def on_peer_connected(self) -> None:
+    def on_peer_connected(self, connection=None) -> None:
         self.ws_connected_at = time.time()
         self._protocol_checked = 0.0
         self._protocol_failure = {}
@@ -172,15 +171,19 @@ class ProtocolSession:
         # 换了一次登录 = 可能换了一个账号，缓存的属主必须作废，否则新账号的群
         # 会被记到旧账号名下（而「属主」正是「只保留当前账号的群」的依据）。
         self.bot_uin = ""
-        task = asyncio.create_task(self._auto_refresh_names())
+        self.request_group_refresh(connection)
+
+    def request_group_refresh(self, connection=None):
+        """连接或本账号成员关系变动时重新核对，读取回执不阻塞消息入库。"""
+        task = asyncio.create_task(self._auto_refresh_names(connection))
         self._group_refresh_tasks.add(task)
         task.add_done_callback(self._group_refresh_tasks.discard)
 
 
-    async def _auto_refresh_names(self) -> None:
+    async def _auto_refresh_names(self, connection=None) -> None:
         try:
             await asyncio.sleep(2)  # 等 NapCat 完成初始化
-            await self.refresh_group_names()
+            await self.refresh_group_names(connection=connection)
         except Exception as e:  # noqa: BLE001
             log.debug("自动拉取群列表失败（不影响消息接收）: %s", e)
 

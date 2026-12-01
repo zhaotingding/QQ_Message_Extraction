@@ -12,6 +12,7 @@ from pathlib import Path
 from aiohttp import WSMsgType, web
 
 from .store import Store
+from .protocol_session import self_membership_notice
 
 log = logging.getLogger("msgx.onebot")
 
@@ -131,6 +132,8 @@ async def _ws(request: web.Request) -> web.WebSocketResponse:
                             pipe.note_ws_online(ws, online)
                     continue
                 if event.get("post_type") in ("notice", "request"):
+                    if self_membership_notice(event) and (not target or str(event["self_id"]) == target):
+                        pipe.request_group_refresh(ws)
                     continue
                 if event.get("post_type") == "message":
                     pipe.note_ws_online(ws, True)
@@ -349,7 +352,9 @@ async def _group_operation(request: web.Request) -> web.Response:
             actions.cancel(str(body.get("job_id", "")))
             result = {"note": "已请求停止后续群，正在等待当前提交结果"}
         return web.json_response({"ok": True, "result": result})
-    except (ValueError, TypeError, KeyError, RuntimeError, OSError, asyncio.TimeoutError) as exc:
+    except asyncio.TimeoutError:
+        return web.json_response({"ok": False, "error": "核对群信息时协议端未及时应答，请检查 QQ 连接后重新预览"}, status=409)
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=409)
 
 

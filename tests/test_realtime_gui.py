@@ -173,7 +173,7 @@ class RealtimeGuiTests(unittest.TestCase):
 
     def test_cancel_confirmation_never_submits(self):
         panel = self.app.group_operations
-        preview = {"token": "cancel", "kind": "leave", "account": "100", "excluded": [], "message_count": 12,
+        preview = {"token": "cancel", "kind": "leave", "account": "100", "excluded": [], "history_policy": "retain", "message_count": 12,
                    "groups": [{"group_id": "11", "group_name": "测试群"}], "text": ""}
         with patch.object(panel, "request") as request:
             panel.show_confirmation(preview)
@@ -182,6 +182,14 @@ class RealtimeGuiTests(unittest.TestCase):
             cancel.invoke()
             request.assert_not_called()
             self.assertFalse(panel.busy)
+
+    def test_legacy_service_cannot_offer_history_preserving_leave(self):
+        panel = self.app.group_operations
+        with patch.object(panel, "request") as request:
+            panel.show_confirmation({"kind":"leave","groups":[{"group_id":"11","group_name":"测试群"}]})
+            self.assertIsNone(panel.window)
+            self.assertIn("保留历史", self.app.status.get())
+            request.assert_not_called()
 
     def test_finished_broadcast_status_shows_counts_only_and_keeps_reason_in_table(self):
         panel = self.app.group_operations
