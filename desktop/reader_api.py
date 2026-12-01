@@ -69,7 +69,7 @@ def _metadata(item: dict) -> dict:
 def _report(ctx, report_id: int) -> dict:
     with ctx.read_store() as store:
         row = store.conn.execute(
-            "SELECT id,window_start,window_end,kind,content,report_path FROM summaries WHERE id=?",
+            "SELECT id,window_start,window_end,kind,content,report_path,msg_count FROM summaries WHERE id=?",
             (report_id,),
         ).fetchone()
         if row is None or row["kind"] not in KINDS:
@@ -82,8 +82,11 @@ def _report(ctx, report_id: int) -> dict:
 def _report_file(ctx, item: dict) -> Path | None:
     if not item["report_path"]:
         return None
+    candidate = Path(item["report_path"])
+    if candidate.drive.startswith("\\\\"):
+        return None
     root = abs_path(ctx.cfg, "report_dir").resolve()
-    path = Path(item["report_path"]).resolve()
+    path = candidate.resolve()
     if path.suffix.lower() == ".html" and path.is_relative_to(root) and path.is_file():
         return path
     return None
@@ -215,6 +218,42 @@ def _usage_details(ctx, totals_only=False) -> dict:
 
 
 def handle(ctx, action: str, payload: dict):
+    if action == "reader.saveTopicKeywords":
+        from contextlib import closing
+        from msgx.store import Store
+        from msgx.topic_reports import canonical, search_terms
+        name = canonical(payload["name"])
+        terms = search_terms(name, payload["keywords"])
+        with closing(Store(abs_path(ctx.cfg, "db_path"))) as store:
+            store.save_topic_keywords(name.casefold(), name, terms, int(payload["revision"]))
+        return {"name": name, "keywords": terms}
+    if action == "reader.periodHtml":
+        from msgx import newspaper
+        from msgx.summarize import md_to_html
+        item = _report(ctx, int(payload["id"]))
+        path = _report_file(ctx, item)
+        if path:
+            try:
+                return newspaper.reading_layout(path.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError):
+                pass
+        # 历史 HTML 缺失时从保存的完整正文恢复阅读版；不写库、不调用模型。
+        info = _metadata(item)
+        issue = newspaper.prepare(item["content"], info["title"], md_to_html, set(), lambda _: "")
+        return newspaper.page(issue, info["kind_label"], info["date_label"],
+                              f"{info['window']} · {item['msg_count']} 条消息 · {info['chars']} 字")
+    if action in ("reader.topicHtml", "reader.openTopicHtml"):
+        from msgx.topic_layout import export_topic, topic_html
+        with ctx.read_store() as store:
+            row = store.topic_work(str(payload["key"]))
+            if not row or not row["revision"]:
+                raise ValueError("主题报还没有已完成的版本")
+            media_root = abs_path(ctx.cfg, "media_dir")
+            if action == "reader.topicHtml":
+                return topic_html(store, row, media_root)
+            path = export_topic(store, row, abs_path(ctx.cfg, "report_dir"), media_root)
+        open_path(path)
+        return True
     if action == "reader.topicUpdate":
         if not ctx.service_running:
             raise ValueError("请在主页启动接收服务，再生成主题报")
@@ -224,7 +263,7 @@ def handle(ctx, action: str, payload: dict):
         try:
             with ctx.read_store() as store:
                 store.conn.execute("BEGIN")
-                return {"reports": store.topic_reports(),
+                return {"reports": store.topic_reports(with_sections=False),
                         "candidates": candidates(store) if payload.get("candidates") else []}
         except FileNotFoundError:
             return {"reports": [], "candidates": []}

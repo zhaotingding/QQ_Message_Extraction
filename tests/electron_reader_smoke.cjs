@@ -1,7 +1,7 @@
 // 在已导入隔离夹具的 Electron 窗口中走通读取、批注、切换保存与用量来源。
 const assert = require('node:assert/strict')
 
-module.exports = async function checkReaderAndUsage(evaluate, capture) {
+module.exports = async function checkReaderAndUsage(evaluate, capture, frameValue, typeText) {
   const wait = async (condition, label) => {
     for (let i = 0; i < 80; i++) {
       if (await evaluate(condition)) return
@@ -10,7 +10,24 @@ module.exports = async function checkReaderAndUsage(evaluate, capture) {
     throw new Error(label)
   }
   const go = page => evaluate(`document.querySelector('[data-page="${page}"]').click(); true`)
+  const clickLabel = label => evaluate(`[...document.querySelectorAll('#page-reader button')].find(b=>b.textContent===${JSON.stringify(label)}).click(); true`)
+  const waitFrame = async (kind, expression) => {
+    for(let i=0;i<80;i++){
+      if(await frameValue(kind,expression)) return
+      await new Promise(resolve=>setTimeout(resolve,125))
+    }
+    throw Error(kind+' 报告子帧未呈现目标内容')
+  }
   await go('reader')
+  await wait(`!!document.querySelector('iframe[title="周期报告图文版"][src]')`, '默认图文阅读未加载')
+  await waitFrame('period', "document.title==='桌面验收摘要' && document.querySelectorAll('table tr').length===3 && document.querySelectorAll('.bar-track').length===2 && !!document.querySelector('figure.diagram') && !window.msgx")
+  await frameValue('period', "document.querySelector('.evidence-links a').click(); true")
+  await waitFrame('period', "location.hash.startsWith('#evidence-')")
+  assert.ok(await evaluate(`document.querySelector('iframe[title="周期报告图文版"]').getAttribute('sandbox')===''`))
+  assert.ok(await evaluate(`document.querySelector('iframe[title="周期报告图文版"]').contentDocument===null`))
+  await frameValue('period', "window.scrollTo({top:0,behavior:'instant'}); true")
+  await capture?.('reader-visual-edition.png')
+  await clickLabel('批注与朗读')
   await wait(`document.querySelector('.reader-article')?.textContent.includes('桌面验收摘要')`, '摘要未呈现')
   assert.equal(await evaluate(`document.querySelector('.reader-mark-blue')?.textContent`), '原有批注')
   assert.equal(await evaluate(`document.querySelector('select[aria-label="阅读状态"]').value`), 'skimmed')
@@ -73,17 +90,27 @@ module.exports = async function checkReaderAndUsage(evaluate, capture) {
   await go('reader')
   await wait(`!document.querySelector('.reader-filters input').disabled
     && document.querySelectorAll('.reader-entry').length === 2`, '重新打开阅读页未恢复已保存筛选')
+  await clickLabel('图文阅读')
+  await waitFrame('period', "document.title==='周报验收' && !!document.querySelector('h2') && !document.querySelector('script')")
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('.reader-filters input:checked')].map(b => b.value)`), ['weekly', 'monthly'])
   const reportTab = label => evaluate(`[...document.querySelectorAll('.reader-tabs button')].find(b=>b.textContent===${JSON.stringify(label)}).click(); true`)
   await reportTab('主题报')
-  await wait(`!!document.querySelector('.topic-options [data-name="RAG"]') && document.querySelector('.topic-article .topic-new')?.textContent === '追加召回结果。'`, '主题候选或新增内容高亮未显示')
-  assert.equal(await evaluate(`document.querySelector('.topic-article p .topic-new').previousSibling.textContent`), '旧信息。')
+  await wait(`!!document.querySelector('.topic-options [data-name="RAG"]') && !!document.querySelector('.topic-article iframe[src]')`, '主题候选或图文阅读未显示')
+  await waitFrame('topic', "document.querySelector('p .revision-new')?.textContent==='追加召回结果。' && document.querySelector('p .revision-new').previousSibling.textContent==='旧信息。' && !!document.querySelector('figure.diagram') && !window.msgx")
   await capture?.('topic-report.png')
-  await evaluate(`(() => { const input=document.querySelector('input[aria-label="主题关键词"]');input.value='没有相关资料的隔离主题';input.dispatchEvent(new Event('input'));document.querySelector('.topic-side > button').click(); })()`)
+  await clickLabel('新建主题')
+  await evaluate(`document.querySelector('input[aria-label="主题名称"]').focus(); true`)
+  await typeText('手动隔离专题')
+  await evaluate(`document.querySelector('textarea[aria-label="匹配关键词"]').focus(); true`)
+  await typeText('不存在的验收词甲、隔离术语乙')
+  await clickLabel('保存匹配词')
+  await wait(`document.querySelector('.topic-side [role=status]').textContent.includes('匹配词已保存')`, '手输匹配词未保存')
+  assert.deepEqual(await evaluate(`window.msgx.call('reader.topics',{}).then(r=>r.reports.find(t=>t.name==='手动隔离专题').keywords)`),['不存在的验收词甲','隔离术语乙'])
+  await clickLabel('生成主题报')
   await wait(`!!document.querySelector('.action-confirm[open]')`, '手动生成未要求确认')
   await evaluate(`document.querySelector('.action-confirm .confirm-yes').click(); true`)
   await wait(`document.querySelector('.topic-side [role=status]').textContent.includes('没有匹配')`, '空资料应无模型请求并明确反馈')
   await reportTab('日报 · 周报 · 月报')
   await wait(`document.querySelector('.reader-layout')?.hidden === false`, '无法返回周期报告')
-  return '手动主题报、增量绿色标注、双币账单、摘要多选及偏好读回、粗读精读卡片、Unicode 批注、切换保存、费用图表与来源消息通过'
+  return '真实报告子帧、表格数值条与导图跳转、手输多关键词保存与生成入口、主题增量高亮、Unicode 批注和阅读历史通过'
 }

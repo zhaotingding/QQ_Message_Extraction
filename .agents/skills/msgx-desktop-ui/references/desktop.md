@@ -12,6 +12,7 @@
 - `desktop/bridge.py` 使用 `ServiceProcess`，分发业务操作；`settings_api.py` 复用 `prefs.update` 局部保存，`messages_api.py` 与 `reader_api.py` 复用 Store 和阅读/朗读实现。修正归属处，不复制整套业务到页面。
 - 默认源码运行使用项目 Conda；安装版由 `installer/` 提供运行时与独立资料根。`MSGX_ROOT`、`MSGX_PREFS` 的有效值由当前入口决定，不能把程序安装目录当可写数据目录。安装模式按 [发布参考](../../msgx-windows-release/references/windows.md)处理。
 - `reader_api._blocks/_display_text` 生成与旧阅读内容相容的显示文本，`renderer/reader.js` 用 `Array.from` 对齐字符偏移；批注写入校验 `content_hash`。修改文本渲染时核对换行、去 Markdown 标记及 emoji；不能直接用 JavaScript UTF-16 字符串下标代替已有字符坐标。
+- 2026-12-01：默认图文阅读从独立的 `msgx://report/` 来源加载沙箱 HTML 子帧，按数据库 ID／主题标识取稿。旧批注和朗读仍用原文字符坐标。用 `node tests/electron_smoke.cjs --reader-only` 在项目 Conda 环境验证真实帧内的图表、锚点跳转、阅读模式切换、手输匹配词和已发布的增量高亮。
 - 朗读仍由 `src/msgx/tts.py` 的 `Narrator` 处理，`reader_api.py` 仅传普通参数并读状态。下节 SAPI 线程与暂停经验可复用，Tk 的点击坐标、`Text` 索引及定时器则仅适用旧界面。
 - 当前桌面验收入口为 `tests/electron_smoke.cjs`，从项目 Conda 环境运行，使用合成数据、模拟服务和实际 Electron 窗口。Python/Tk 测试通过不代表此入口通过；既有证据与本次实际结果分别报告。
 

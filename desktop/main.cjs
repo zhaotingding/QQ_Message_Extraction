@@ -246,9 +246,25 @@ if (!app.requestSingleInstanceLock()) {
     window.focus()
   })
   app.whenReady().then(async () => {
-    // 自定义协议只提供界面目录中的静态资源，不允许目录跳转或访问用户文件。
-    protocol.handle('msgx', request => {
+    // 报告子帧用独立来源，仅按数据库标识取稿；归档 HTML 不获得应用脚本、IPC 或文件权限。
+    protocol.handle('msgx', async request => {
       const url = new URL(request.url)
+      if (url.hostname === 'report' && request.method === 'GET') {
+        const match = /^\/(period|topic)\/id-([^/]+)$/.exec(url.pathname)
+        if (!match) return new Response('', { status: 404 })
+        try {
+          const key = decodeURIComponent(match[2])
+          const period = match[1] === 'period'
+          if (period && !/^[1-9]\d*$/.test(key)) return new Response('', { status: 404 })
+          const html = await backend(period ? 'reader.periodHtml' : 'reader.topicHtml', period ? { id: key } : { key })
+          return new Response(html, { headers: {
+            'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors msgx://app"
+          } })
+        } catch {
+          return new Response('报告读取失败，请刷新或切换到文字批注。', { status: 404, headers: {'Content-Type':'text/plain; charset=utf-8'} })
+        }
+      }
       const file = url.pathname.slice(1)
       if (url.hostname !== 'app' || !/^[a-z][\w-]*\.(html|js|css)$/.test(file)) {
         return new Response('', { status: 404 })
@@ -271,6 +287,9 @@ if (!app.requestSingleInstanceLock()) {
     })
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     window.webContents.on('will-navigate', event => event.preventDefault())
+    window.webContents.on('will-frame-navigate', event => {
+      if (!event.isMainFrame && !event.url.startsWith('msgx://report/')) event.preventDefault()
+    })
     const updater = installed && !msgxLocalPreview && process.platform === 'win32'
       ? require('electron-updater').autoUpdater : null
     if (updater) {

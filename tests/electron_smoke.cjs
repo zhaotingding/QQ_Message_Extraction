@@ -82,10 +82,10 @@ async function run() {
       const resolve = pending.get(result.id)
       if (resolve) { pending.delete(result.id); resolve(result) }
     })
-    const send = (method, params = {}) => new Promise(resolve => {
+    const send = (method, params = {}, sessionId) => new Promise(resolve => {
       const key = ++id
       pending.set(key, resolve)
-      socket.send(JSON.stringify({ id: key, method, params }))
+      socket.send(JSON.stringify({ id: key, method, params, sessionId }))
     })
     evaluate = async expression => {
       const response = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })
@@ -93,6 +93,31 @@ async function run() {
       const { result, exceptionDetails } = response.result
       if (exceptionDetails) throw new Error(result.description || exceptionDetails.text)
       return result.value
+    }
+    // 独立来源的报告不向应用页面开放 DOM；验收通过隔离 Electron 实例的 DevTools 检查真实子帧。
+    async function frameValue(kind, expression) {
+      const prefix = 'msgx://report/' + kind + '/id-'
+      const {result:targets} = await send('Target.getTargets')
+      const target = targets.targetInfos.find(t=>t.type==='iframe' && t.url.startsWith(prefix))
+      let sessionId, contextId
+      try {
+        if (target) {
+          const attached = await send('Target.attachToTarget',{targetId:target.targetId,flatten:true})
+          sessionId = attached.result?.sessionId
+          if (!sessionId) return null
+        } else {
+          const tree = await send('Page.getFrameTree')
+          const child = tree.result?.frameTree.childFrames?.find(f=>f.frame.url.startsWith(prefix))
+          if (!child) return null
+          const world = await send('Page.createIsolatedWorld',{frameId:child.frame.id,worldName:'reader-test'})
+          contextId = world.result?.executionContextId
+          if (!contextId) return null
+        }
+        const res = await send('Runtime.evaluate',{expression,contextId,returnByValue:true},sessionId)
+        return res.result?.result?.value
+      } finally {
+        if (sessionId) await send('Target.detachFromTarget',{sessionId})
+      }
     }
     const light = state => wait(
       () => evaluate(`document.querySelector('[data-page="status"] .service-light')?.dataset.state === '${state}'`),
@@ -104,6 +129,18 @@ async function run() {
       await fs.writeFile(path.join(isolated, filename), Buffer.from(shot.result.data, 'base64'))
     }
     await wait(() => evaluate("document.querySelectorAll('#navigation button').length === 6"), '主导航未构建')
+    const checkReader = () => require('./electron_reader_smoke.cjs')(
+      evaluate, capture, frameValue, text => send('Input.insertText', {text}))
+    if (process.argv.includes('--reader-only')) {
+      await evaluate("window.msgx.call('status.start')")
+      await wait(() => evaluate("window.msgx.call('status.read').then(s=>s.health?.ok)"), '隔离接收服务未就绪')
+      console.log(await checkReader())
+      await evaluate("window.msgx.call('status.stop')")
+      await wait(() => evaluate("window.msgx.call('status.read').then(s=>!s.serviceRunning)"), '隔离服务未退出')
+      void send('Page.close')
+      await Promise.race([exited, pause(5000).then(() => { if (gui.exitCode == null) throw Error('阅读验收窗口未退出') })])
+      return
+    }
     assert.equal(await evaluate("window.msgx.call('desktop.update.status').then(s => s.phase)"), 'unavailable')
     const shellSizes = () => evaluate(`(() => {
       const size = (selector, axis) => document.querySelector(selector).getBoundingClientRect()[axis]
@@ -266,7 +303,7 @@ async function run() {
     await evaluate("document.querySelector('[aria-label=前进]').click()")
     await wait(() => evaluate("document.querySelector('#inspector-title').textContent === '接收概览'"), '前进未切回消息页')
     console.log('标题栏、菜单、前进后退、详情切换与窄窗侧栏通过')
-    console.log(await require('./electron_reader_smoke.cjs')(evaluate, capture))
+    console.log(await checkReader())
     assert.match(await fs.readFile(path.join(isolated, '.ui', 'preferences.yaml'), 'utf8'),
       /reader_kinds:\s*\r?\n- weekly\r?\n- monthly/)
     await capture('reader-filters.png')

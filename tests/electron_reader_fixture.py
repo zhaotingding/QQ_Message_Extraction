@@ -7,6 +7,8 @@ from pathlib import Path
 
 from msgx.models import Msg
 from msgx.store import Store
+from msgx import newspaper
+from msgx.summarize import md_to_html
 from msgx.summary_review import content_hash, save_review
 from msgx.time_rules import BEIJING
 
@@ -26,10 +28,25 @@ def seed(root: Path) -> dict:
             store.save_summary_job("daily", start.isoformat(), (start + timedelta(days=1)).isoformat(),
                                    "pending", now=now, error="今日模型预算已用尽（已用 ¥21.31，日上限 ¥10.00）。北京时间次日零点后自动检查")
         midnight = int(datetime.combine(today, datetime.min.time(), BEIJING).timestamp())
-        report_id = store.add_summary("", midnight-86400, midnight, 1, text, "daily")
+        report_dir = root / "data" / "reports"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        archive = report_dir / "reader-fixture.html"
+        source = """<article><h1>桌面验收摘要</h1><p>已有报告保留原来的图表。</p>
+        <section data-topic="实测"><h2>主题 🧪</h2><p>保留原有批注和正文标点。</p><table data-bars="2"><caption>同设备延迟</caption>
+        <tr><th>方案</th><th>实测</th></tr><tr><td>甲</td><td>20 ms</td></tr><tr><td>乙</td><td>10 ms</td></tr></table></section>
+        <section><h2>后续计划</h2><figure><figcaption>复现流程</figcaption><ol><li>复测</li><li>核对</li></ol></figure></section></article>"""
+        issue = newspaper.prepare(source, "日报", md_to_html, set(), lambda _: "")
+        document = newspaper.page(issue, "日报", today.isoformat(), "隔离材料")
+        archive.write_text(document.replace("</body>", "<script>document.title='旧文件脚本已执行'</script></body>"), encoding="utf8")
+        report_id = store.add_summary("", midnight-86400, midnight, 1, text, "daily", str(archive))
+        topic_sources = {(today-timedelta(days=1)).isoformat(): content_hash("检索增强生成。")}
+        store.start_topic("rag", "RAG", {})
+        store.finish_topic("rag", [{"id":1,"title":"检索进展","body":"旧信息。"}], topic_sources, True)
         store.start_topic("rag", "RAG", {})
         store.finish_topic("rag", [{"id":1, "title":"检索进展", "body":"旧信息。追加召回结果。", "title_new":False,
-                                    "parts":[["旧信息。", False], ["追加召回结果。", True]]}], {}, True)
+                                    "parts":[["旧信息。", False], ["追加召回结果。", True]],
+                                    "visual":{"kind":"steps","caption":"检索流程","items":["召回","评估"]}}], topic_sources, True,
+                           meta={"keywords":["RAG","检索增强"],"overview":"新的复验结果可读。","baseline":False})
         weekly_id = store.add_summary("", now - 86400 * 7, now - 86400, 1, weekly_text, "weekly")
         store.add_summary("", now - 86400 * 35, now - 86400 * 7, 1, "# 月报验收\n本月内容。", "monthly")
         msg_id = store.insert_message(Msg(msg_id="reader-test-no-qq", group_id="90001",
