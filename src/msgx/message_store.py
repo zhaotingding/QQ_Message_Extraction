@@ -287,6 +287,14 @@ class MessageStore:
     def get_image(self, image_id: int):
         return self.conn.execute("SELECT * FROM message_images WHERE id=?", (image_id,)).fetchone()
 
+    def report_image_path(self, image_id: int, start: int, end: int) -> str:
+        """按本期窗口和当前逐图选择读取配图位置，包括恢复后重新保存的报告。"""
+        row = self.conn.execute(
+            "SELECT i.media_path FROM message_images i JOIN messages m ON m.id=i.message_row "
+            "WHERE i.id=? AND i.include_vision=1 AND m.include_vision=1 AND m.ts>=? AND m.ts<?",
+            (image_id, start, end)).fetchone()
+        return row[0] if row else ""
+
     def pending_images(self, limit: int = 200) -> list:
         sender_sql, sender_params = self._sender_condition("m.")
         return list(self.conn.execute(
@@ -544,7 +552,7 @@ class MessageStore:
             item = dict(row)
             if item["has_media"]:
                 images = list(self.conn.execute(
-                    "SELECT ocr_text,vision_text,include_vision FROM message_images"
+                    "SELECT id,media_path,ocr_text,vision_text,include_vision FROM message_images"
                     " WHERE message_row=? ORDER BY image_index", (item["id"],)))
             else:
                 images = []
@@ -554,8 +562,9 @@ class MessageStore:
                     if item["include_vision"] and image["include_vision"]:
                         part = image["vision_text"] or image["ocr_text"]
                         if part:
-                            parts.append(part)
-                item["summary_picture"] = "\n".join(parts)
+                            parts.append((image["id"] if image["media_path"] else None, part))
+                item["summary_images"] = parts
+                item["summary_picture"] = "\n".join(text for _, text in parts)
             else:
                 item["summary_picture"] = ((item["vision_text"] or item["ocr_text"])
                                            if item["include_vision"] else "")

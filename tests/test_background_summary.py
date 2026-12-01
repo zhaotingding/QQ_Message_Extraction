@@ -47,6 +47,7 @@ class BackgroundSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.llm.snapshot = lambda: self.llm
         self.posts, self.gets = [], []
         self.fail_get = True
+        self.response_text = "完整摘要"
 
         @asynccontextmanager
         async def post(url, **options):
@@ -58,7 +59,7 @@ class BackgroundSummaryTests(unittest.IsolatedAsyncioTestCase):
             self.gets.append(url)
             if self.fail_get:
                 raise ClientPayloadError("模拟正文断线")
-            yield response("completed")
+            yield response("completed", self.response_text)
 
         self.llm.session = AsyncMock(return_value=SimpleNamespace(post=post, get=get))
         self.key = ("daily", "2026-10-08", "2026-10-09")
@@ -154,6 +155,7 @@ class BackgroundSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.llm.cfg["api"]["input_price"] = 999
         self.llm.cfg["summary"]["target_chars"] = 9000
         self.fail_get = False
+        self.response_text = "<article><h1>测试日报</h1><section><h2>离线部署</h2><p>已运行。</p></section></article>"
         # 模拟成稿保存失败：API 结果及账单已经持久保存，下一次只完成本地写入。
         with patch("msgx.config.api_key", return_value="synthetic-key"), \
                 patch.object(LLM, "budget_wait_reason", side_effect=AssertionError("取回已接受的摘要不检查新请求预算")):
@@ -161,8 +163,8 @@ class BackgroundSummaryTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(OSError):
                     await self.run_daily()
             result = await self.run_daily()
-        self.assertTrue(Path(result["path"]).is_file())
-        self.assertEqual(result["content"], "完整摘要")
+        self.assertIn('<section class="story"', Path(result["path"]).read_text(encoding="utf-8"))
+        self.assertEqual(result["content"], "# 测试日报\n\n## 离线部署\n\n已运行。")
         self.assertEqual(result["count"], 1)
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(len(self.gets), 2)

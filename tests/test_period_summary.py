@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from msgx.store import Store
+from msgx import newspaper
 from msgx import summarize as S
 from msgx.llm import IncompleteResponse
 from msgx.models import Msg
@@ -187,6 +188,76 @@ class PeriodSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"{start} 00:00 — {end} 00:00", page)
         self.assertIn("上限 2000 字", page)
         self.assertEqual(result["chars"], summary_chars(result["content"]))
+
+    async def test_model_html_publishes_visual_periods_and_keeps_readable_sources(self):
+        from PIL import Image
+        day = date(2026, 8, 3)
+        stamp, _ = self.sm._day_bounds(day)
+        media = Path(self.tmp.name) / "media"
+        media.mkdir()
+        self.sm.cfg["app"]["media_dir"] = str(media)
+        picture = media / "device.png"
+        Image.new("RGB", (40, 20), "green").save(picture)
+        ident = self.store.insert_message(Msg(group_id="lab", msg_id="pic", ts=stamp+5,
+            text="原始实验记录 [出处](https://example.invalid/test)", msg_type="mixed", image_urls=["fixture:device"]))
+        image_id = self.store.conn.execute("SELECT id FROM message_images WHERE message_row=?", (ident,)).fetchone()[0]
+        self.store.set_image_result(image_id, media_path=str(picture), ocr_text="端侧设备 8 GB")
+        self.store.set_image_include(image_id, True)
+        article = f"""<article><h1>端侧推理进入设备实测</h1><p>两种部署路径开始在同一台设备上比较。</p>
+        <section data-topic="工程验证"><h2>端侧部署</h2><p>第一组已跑通。</p>
+        <figure><img data-image="{image_id}"><figcaption>设备内存 8 GB</figcaption></figure></section>
+        <section data-topic="工程验证"><h2>工具链与设备</h2>
+        <table><caption>部署条件</caption><tr><th>工具<th>条件<tr><td>本地<td>8 GB</table></section>
+        <section data-topic="工作流"><h2>验证流程</h2><figure><figcaption>复现步骤</figcaption>
+        <ol><li>载入模型</li><li>检查输出</li></ol></figure><p>见<a href="https://example.invalid/test">实验记录</a>。
+        <a href="https://other.invalid/unsourced">补充文字</a></p>
+        <figure><img data-image="999999" src="https://example.invalid/missing"><figcaption>补充说明</figcaption></figure>
+        <style>DONOTPRINT</style></section></article>"""
+        for kind, start, end in [("daily", day, day+timedelta(days=1)), ("weekly", day, day+timedelta(days=7)),
+                                  ("monthly", day.replace(day=1), date(2026, 9, 1))]:
+            self.llm.replies = [article]
+            report = await self.sm.run_period(kind, start, end)
+            system, body, _ = self.llm.calls[-1]
+            self.assertIn("data-topic", system)
+            self.assertIn(f"【配图 #{image_id}】", body)
+            if kind != "daily":
+                self.assertNotIn("原始实验记录", body)
+            self.assertTrue(report["content"].startswith("# 端侧推理"))
+            self.assertNotIn("<article>", report["content"])
+            page = Path(report["path"]).read_text(encoding="utf-8")
+            self.assertEqual(page.count('class="story"'), 2)
+            self.assertIn('href="#story-2"', page)
+            self.assertIn("<table>", page)
+            self.assertIn("<tr><td>本地</td><td>8 GB</td></tr>", page)
+            self.assertIn('class="diagram"', page)
+            self.assertEqual(page.count('src="data:image/jpeg;base64,'), 1)
+            self.assertIn('href="https://example.invalid/test"', page)
+            self.assertNotIn("DONOTPRINT", page)
+            self.assertNotIn("https://example.invalid/missing", page)
+            self.assertNotIn("https://other.invalid", page)
+            self.assertNotIn(str(picture), page)
+        self.assertEqual(len(self.llm.calls), 3)
+        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM summaries").fetchone()[0], 3)
+
+    def test_excess_desks_preserve_the_tail_and_unavailable_photos(self):
+        items = "".join(f'<section><h2>方向{i}</h2><p>进展{i}</p></section>' for i in range(7))
+        issue = newspaper.prepare(f'<article><h1>本期变化</h1>{items}</article>', '日报', S.md_to_html, set(), lambda _: "")
+        self.assertEqual(len(issue.stories), 4)
+        self.assertIn("进展6", issue.content)
+        self.assertIn("技术简讯", issue.content)
+        self.assertEqual(newspaper.image_data(Path(self.tmp.name) / "missing.png", self.tmp.name), "")
+
+    async def test_unreadable_html_keeps_paid_original_without_another_request(self):
+        day = date(2026, 8, 3)
+        self.add_message(day, "隔离材料")
+        source = "<article><h1>只有标题</h1></article>"
+        self.llm.replies = [source]
+        with self.assertRaisesRegex(ValueError, "原稿已保存"):
+            await self.sm.run_period("daily", day, day+timedelta(days=1))
+        draft, = (self.sm.report_dir / "unfinished").glob("*.txt")
+        self.assertEqual(draft.read_text(encoding="utf-8"), source)
+        self.assertEqual(len(self.llm.calls), 1)
+        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM summaries").fetchone()[0], 0)
 
     async def test_all_messages_over_8000_and_complete_report_are_preserved(self):
         start, end = date(2026, 8, 3), date(2026, 8, 4)
