@@ -77,16 +77,19 @@ function mediaLabel(row) {
 function keywordExcerpt(row, action) {
   const item = control('', action);
   item.className = 'keyword-excerpt';
-  for (const [text, hit] of row.keyword_excerpt) {
+  const parts = row.keyword_excerpt || [[snippet(row), false]];
+  for (const [text, hit] of parts) {
     item.append(hit ? node('mark', text) : document.createTextNode(text));
   }
+  item.title = item.textContent;
   return item;
 }
 
 function keywordLabels(row) {
-  const group = node('div');
+  const group = node('div', null, 'keyword-labels');
   for (const { rule, examples } of row.keyword_labels) {
     const label = examples.join('、') || (rule.startsWith('re:') ? '正则匹配' : rule);
+    if (group.childNodes.length) group.append('、');
     group.append(Object.assign(node('span', label, 'keyword-label'), { title: rule }));
   }
   return group;
@@ -454,7 +457,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       cells: [
         formatTime(row.ts), identityCell('group', row.group_id, groupName(row)),
         identityCell('sender', row.sender_id, row.sender_name),
-        Object.assign(control(snippet(row), () => select(row)), { title: snippet(row) }),
+        keywordExcerpt(row, () => select(row)),
         imageCell(row),
       ],
     })), '没有符合筛选条件的消息');
@@ -553,7 +556,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     relatedNote.textContent = account ? `QQ ${account} · 本人发出、被单独 @ 或引用回复` : '尚未确定当前 QQ 账号';
     fill(relatedGrid, relatedRows.map(row => ({
       id: row.id, cells: [formatTime(row.ts), identityCell('group', row.group_id, groupName(row)), row.relation === 'self' ? '我发出的' : '回复我的',
-        identityCell('sender', row.sender_id, row.sender_name), control(snippet(row), () => select(row))],
+        identityCell('sender', row.sender_id, row.sender_name), keywordExcerpt(row, () => select(row))],
     })), '没有与当前 QQ 相关的消息');
   }
 
@@ -610,7 +613,8 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       nextKeyword.disabled = !result.more;
       fill(keywordGrid, keywordRows.map(row => ({
         id: row.id, className: 'msgx-hit-row',
-        cells: [formatTime(row.ts), keywordExcerpt(row, () => locate(row.id)), keywordLabels(row),
+        cells: [formatTime(row.ts), keywordExcerpt(row, () => locate(row.id,
+          row.keyword_image_id ? `${row.id}:${row.keyword_image_id}` : null)), keywordLabels(row),
           identityCell('group', row.group_id, groupName(row)), identityCell('sender', row.sender_id, row.sender_name)],
       })), '没有关键词命中，可配置普通词或正则表达式');
     } catch (error) {

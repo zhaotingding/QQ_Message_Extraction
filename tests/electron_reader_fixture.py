@@ -45,7 +45,8 @@ def seed(root: Path) -> dict:
             sender_name="隔离图片", ts=now-600, msg_type="mixed", image_urls=["fixture:local"],
             text="长文本图片验收。" * 60 + "全文末尾可见"), bot_uin="100001")
         store.conn.execute("UPDATE messages SET media_state='filtered' WHERE id=?", (photo,))
-        store.conn.execute("UPDATE message_images SET media_state='filtered' WHERE message_row=?", (photo,))
+        store.conn.execute("UPDATE message_images SET media_state='filtered',ocr_text=? WHERE message_row=?",
+                           ("图中是设备说明。" * 35 + "重置之后恢复。" * 25, photo))
         store.record_api_call(ts=now, purpose="摘要总结", source_ids=[msg_id], model="验收模型",
                               usage={"prompt_tokens": 10, "completion_tokens": 2},
                               cost_cny=0.0012, cost_usd=0.0001, status="ok", provider="OpenAI 官方",

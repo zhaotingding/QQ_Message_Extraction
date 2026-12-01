@@ -52,12 +52,20 @@ module.exports = async function checkMessages(evaluate, capture) {
   await evaluate(`document.querySelector('dialog[open] textarea').value='re:^(?!.*广告).*(?:实时验收入库|重置|)'; true`);
   await click('保存并生效', 'dialog[open]');
   await wait(`[...document.querySelectorAll('.msgx-view-keywords .msgx-hit-row button')].some(b => b.textContent === 'Electron 实时验收入库')`, '关键词筛选未生效');
-  assert.deepEqual(await evaluate(`[...document.querySelectorAll('.msgx-view-keywords .keyword-label')].map(e=>e.textContent)`), ['实时验收入库']);
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('.msgx-view-keywords .keyword-label')].map(e=>e.textContent).sort()`), ['实时验收入库', '重置'].sort());
+  const keywordHeights = await evaluate(`[...document.querySelectorAll('.msgx-view-keywords .msgx-hit-row')].map(r=>r.getBoundingClientRect().height)`);
+  assert.ok(keywordHeights.length === 2 && keywordHeights.every(h => h === keywordHeights[0] && h <= 32), '长 OCR 与短文本必须等高');
+  assert.ok(await evaluate(`[...document.querySelectorAll('.keyword-excerpt')].some(b=>b.title.includes('重置') && b.querySelector('mark'))`));
+  if (capture) await capture('keyword-density.png');
   await evaluate(`[...document.querySelectorAll('.msgx-view-keywords .msgx-hit-row button')].find(b => b.textContent === 'Electron 实时验收入库').click(); true`);
   await wait(`[...document.querySelectorAll('#page-messages p')].some(p => p.textContent.includes('同群历史上下文'))`, '关键词未定位到同群历史');
   await click('返回关键词消息');
   await wait(`document.querySelector('.msgx-view-keywords mark')?.textContent === '实时验收入库'`, '未返回到带高亮的关键词');
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('.msgx-view-keywords th')].map(th=>th.textContent)`),['时间','内容','命中关键词','群','发送者']);
+  await evaluate(`document.querySelector('[data-page="status"]').click(); true`);
+  await wait(`[...document.querySelectorAll('.home-feed .msgx-current td:nth-child(4) mark')].some(m => m.textContent === '实时验收入库')`, '首页正文未标绿');
+  assert.ok(await evaluate(`[...document.querySelectorAll('.home-feed mark')].every(m=>getComputedStyle(m).color !== getComputedStyle(m.parentElement).color)`));
+  await evaluate(`document.querySelector('[data-page="messages"]').click(); true`);
 
   const result = await evaluate(`(async () => {
     const { mount } = await import('msgx://app/messages.js');

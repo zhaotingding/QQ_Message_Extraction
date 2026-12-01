@@ -84,7 +84,8 @@ def _hit_spans(pattern, text):
 
 def keyword_preview(rules, row):
     fields = [("", row.get("plain_text") or row.get("text") or "")]
-    for item in [row, *(row.get("images") or [])]:
+    images = row.get("images") or []
+    for item in [*images, row]:
         fields.extend((label, item.get(key) or "") for label, key in (("OCR · ", "ocr_text"), ("图片识别 · ", "vision_text")))
     fields = list(dict.fromkeys((label, value) for label, value in fields if value))
     hits = [[] for _ in fields]
@@ -107,7 +108,8 @@ def keyword_preview(rules, row):
     index = next((i for i, spans in enumerate(hits) if spans), 0)
     prefix, text = fields[index] if fields else ("", "（无文本）")
     spans = sorted(hits[index]) if hits else []
-    start = max(0, spans[0][0] - 70) if spans else 0
+    # 单行预览只在首个命中前留少量文字，窄列中也能看到 OCR 的命中位置。
+    start = spans[0][0] - 8 if spans and spans[0][0] > 12 else 0
     end = min(len(text), start + 280)
     parts = [(prefix + ("…" if start else ""), False)]
     pos = start
@@ -121,4 +123,6 @@ def keyword_preview(rules, row):
         parts.append((text[max(a, pos):min(b, end)], True))
         pos = min(b, end)
     parts.append((text[pos:end] + ("…" if end < len(text) else ""), False))
-    return {"keyword_excerpt": parts, "keyword_labels": labels}
+    source_field = {"OCR · ": "ocr_text", "图片识别 · ": "vision_text"}.get(prefix)
+    image_id = next((im.get("id") for im in images if im.get(source_field) == text), None) if source_field else None
+    return {"keyword_excerpt": parts, "keyword_labels": labels, "keyword_image_id": image_id}

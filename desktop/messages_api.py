@@ -12,10 +12,19 @@ def _saved_rules(ctx):
     return prefs.load(ctx.prefs_file).get("message_keywords") or []
 
 
-def _decorate(rows, rules):
+def _decorate(rows, rules, *, keyword_page=False):
     for row in rows:
         row["keyword_matches"] = matching_message(rules, row)
         row["plain_text"] = prefs.plain_text(row.get("text") or "")
+        if keyword_page:
+            row.update(keyword_preview(rules, row))
+        elif row["keyword_matches"]:
+            # 首页和同群上下文会逐图展开，各图仅展示自己的命中或共用正文的命中。
+            row["keyword_excerpt"] = keyword_preview(rules, row)["keyword_excerpt"]
+            for image in row.get("images") or []:
+                fields = {**row, **image, "images": []}
+                parts = keyword_preview(rules, fields)["keyword_excerpt"]
+                image["keyword_excerpt"] = parts if any(hit for _, hit in parts) else None
     return rows
 
 
@@ -120,10 +129,7 @@ def handle(ctx, action, payload):
                                                   keyword_rules=rules, offset=max(0, int(payload.get("offset", 0))))
         except FileNotFoundError:
             items = []
-        rows = _decorate(items[:200], rules)
-        if action == "messages.keywords":
-            for row in rows:
-                row.update(keyword_preview(rules, row))
+        rows = _decorate(items[:200], rules, keyword_page=action == "messages.keywords")
         return {"items": rows, "more": len(items) > 200}
     if action == "messages.image-open":
         return _open_image(ctx, payload)
