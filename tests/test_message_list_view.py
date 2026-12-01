@@ -14,6 +14,33 @@ from msgx.store import Store
 
 
 class MessageListView(unittest.TestCase):
+    def test_open_group_from_activity_and_read_archived_account_history(self):
+        from msgx.models import Msg
+        with tempfile.TemporaryDirectory() as tmp, contextlib.closing(Store(Path(tmp) / "groups.db")) as db:
+            for who, mid, text in [("100","1","甲的历史"), ("200","2","乙的历史"), ("","3","旧库未记录接收账号")]:
+                db.insert_message(Msg(group_id="11",msg_id=mid,ts=100+int(mid),text=text), "同名群", who)
+            db.sync_account_groups("100", {"11":"同名群","22":"同名群"})
+            db.sync_account_groups("200", {"11":"同名群"})
+            cfg = {"napcat":{"account":"100"}, "watch":{"groups":["22"]}}
+            @contextlib.contextmanager
+            def reader(_cfg=None):
+                with contextlib.closing(Store(db.db_path,readonly=True)) as view:
+                    yield view
+            ctx = SimpleNamespace(cfg=cfg,service_cfg=cfg,service_running=True,prefs_file=Path(tmp)/"prefs.yaml",read_store=reader)
+            args = {"view":"list","group_id":"11","member_history":True}
+            before = messages_api.handle(ctx,"messages.recent",args)
+            self.assertEqual({r["text"] for r in before["items"]},{"甲的历史","旧库未记录接收账号"})
+            db.mark_group_departed("100","11")
+            ctx.service_running = False
+            after = messages_api.handle(ctx,"messages.recent",{"view":"list","group_id":"11"})
+            self.assertEqual([r["id"] for r in after["items"]],[r["id"] for r in before["items"]])
+            self.assertTrue(all(r["departed"] for r in after["items"]))
+            self.assertEqual([r["group_id"] for r in after["groups"] if r.get("departed")], ["11"])
+            cfg["napcat"]["account"] = "200"
+            other = messages_api.handle(ctx,"messages.recent",args)
+            self.assertEqual({r["text"] for r in other["items"]},{"乙的历史","旧库未记录接收账号"})
+            self.assertFalse(any(r.get("departed") for r in other["items"]))
+
     def test_old_page_uses_current_rules_and_cursor_survives_new_arrivals(self):
         from msgx import prefs
         with tempfile.TemporaryDirectory() as tmp, contextlib.closing(Store(Path(tmp) / "history.db")) as db:

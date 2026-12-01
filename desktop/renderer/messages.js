@@ -3,7 +3,7 @@ import { decorateAction } from './workbench.js';
 const OPERATION_LABELS = {
   pending: '待发送', sending: '已提交，等待结果', sent: '发送成功',
   unknown: '结果未知', failed: '明确失败', not_sent: '未发送',
-  left: '已退群，清理未完成', cleaned: '已退群并清理',
+  left: 'QQ 已确认退出，待同步本地标记', departed: '已退出，历史保留', cleaned: '旧版已退群并清理',
 };
 const HOME_PAGE_SIZE = 300;
 const time = new Intl.DateTimeFormat('zh-CN', {
@@ -48,7 +48,8 @@ function formatTime(seconds) {
 }
 
 function groupName(row) {
-  return row.group_name || row.group_id || '—';
+  const label = row.group_name || row.group_id || '—';
+  return row.departed ? '已退出 · ' + label : label;
 }
 
 function snippet(row) {
@@ -239,6 +240,9 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   let selectedDetails;
   let contextId = null;
   let groupForTrend = saved.trend || '';
+  let inspectedGroup = listOnly ? saved.inspectedGroup || '' : '';
+  let groupDirectory = new Map();
+  let observedLeave = '', refreshedLeave = '';
   let ascending = Boolean(saved.ascending);
   let keywordOffset = saved.keywordOffset || 0;
   let loadVersion = 0;
@@ -261,7 +265,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   container.append(page);
 
   const filter = choice('显示', [['all', '全部消息'], ['images', '仅看图片']], saved.filter || 'all');
-  const group = choice('群', [['', '全部群'], ...(saved.group ? [[saved.group, saved.group]] : [])], saved.group || '');
+  const group = choice('群', [['', '全部群'], ...(saved.group ? [[saved.group, saved.groupLabel || saved.group]] : [])], saved.group || '');
   let sender = saved.sender || null;
   const highlight = { group: '', sender: '' };
   const senderChip = control('', () => { sender = null; highlight.sender = ''; changeFilter(); });
@@ -336,8 +340,19 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   const period = choice('趋势天数', [['7', '7'], ['14', '14'], ['30', '30']], saved.period || '14');
   period.input.onchange = () => refresh(true);
   const leave = control('退出所选群…', () => showOperation('leave'));
+  const leaveNote = node('p', '', 'msgx-muted');
+  leaveNote.setAttribute('role', 'status');
+  leaveNote.hidden = true;
+  const readLeave = control('读取本次退群结果', () => loadJob(observedLeave));
+  readLeave.hidden = true;
+  const backActivity = control('返回群活跃度', () => app.navigate('messages'));
+  if (listOnly) {
+    toolbar.append(leave, backActivity);
+    status.after(leaveNote, readLeave);
+  }
   const activityBar = node('div', null, 'toolbar msgx-toolbar');
-  activityBar.append(period.label, leave);
+  activityBar.append(period.label);
+  if (!listOnly) activityBar.append(leave);
   const sort = control(ascending ? '综合日均 ↑' : '综合日均 ↓', () => {
     ascending = !ascending;
     sort.textContent = ascending ? '综合日均 ↑' : '综合日均 ↓';
@@ -349,7 +364,13 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   const trendCanvas = node('canvas', null, 'msgx-trend');
   trendCanvas.role = 'img';
   const trendNote = node('p', null, 'msgx-muted');
-  activityView.append(activitySummary, activityBar, activityGrid.wrap, trendLabel, trendCanvas, trendNote);
+  activityView.append(activitySummary, activityBar);
+  if (!listOnly) activityView.append(leaveNote, readLeave);
+  activityView.append(activityGrid.wrap, trendLabel, trendCanvas, trendNote);
+  activityGrid.body.addEventListener('click', event => {
+    const tr = event.target.closest('tr[data-key]');
+    if (tr && !event.target.closest('button')) inspectGroup(tr.dataset.key);
+  });
 
   const relatedNote = node('p', null, 'msgx-muted');
   const relatedGrid = grid(['时间', '群', '关系', '发送者', '内容']);
@@ -421,7 +442,14 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       view.hidden = key !== id;
       tabButtons.get(key)?.setAttribute('aria-pressed', String(key === id));
     }
-    if (!jobInitialized && (id === 'activity' || id === 'broadcast')) {
+    if (id === 'activity' || id === 'broadcast' || (listOnly && group.input.value)) initJob();
+    if (id === 'activity') renderActivity();
+    if (id === 'related') renderRelated();
+    if (fetch) void refresh(true);
+  }
+
+  function initJob() {
+    if (!jobInitialized) {
       jobInitialized = true;
       void loadJob('').then(() => {
         if (disposed) return;
@@ -429,9 +457,6 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
         updateOperationButtons();
       });
     }
-    if (id === 'activity') renderActivity();
-    if (id === 'related') renderRelated();
-    if (fetch) void refresh(true);
   }
 
   function renderFilters() {
@@ -620,6 +645,16 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     })), '没有与当前 QQ 相关的消息');
   }
 
+  function inspectGroup(id) {
+    const item = (activity.groups || []).find(g => String(g.group_id) === String(id));
+    if (!item) return;
+    const gid = String(item.group_id);
+    groupForTrend = group.input.value = gid;
+    app.state.homeMessages = {...app.state.homeMessages, group: gid, groupLabel: groupName(item), inspectedGroup: gid,
+      sender: null, filter: 'all', pageCursors: [], contextId: null, selectedId: null};
+    void app.navigate('status');
+  }
+
   function renderActivity() {
     const groups = activity.groups || [];
     const sorted = ascending ? [...groups].reverse() : groups;
@@ -631,11 +666,8 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     fill(activityGrid, sorted.map(row => ({
       id: row.group_id, className: row.group_id === groupForTrend ? 'msgx-selected-row' : '',
       cells: [
-        control(groupName(row), () => {
-          groupForTrend = String(row.group_id);
-          group.input.value = groupForTrend;
-          changeFilter();
-        }), row.group_id, row.count, row.count3, row.count7, row.count30,
+        Object.assign(control(groupName(row), () => inspectGroup(row.group_id)), {title: `查看该群消息（${row.group_id}）`}),
+        row.group_id, row.count, row.count3, row.count7, row.count30,
         Number(row.score).toFixed(2), formatTime(row.last_ts),
       ],
     })), '没有可显示的群');
@@ -762,6 +794,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     const args = {view: activeView, sender_id: sender?.id || '', limit: take,
       images: filter.input.value === 'images', group_id: pickedGroup,
       activity_group: groupForTrend, activity_days: Number(period.input.value)};
+    if (listOnly && pickedGroup && pickedGroup === inspectedGroup) args.member_history = true;
     if (pageCursors.length) args.before = pageCursors.at(-1);
     const key = JSON.stringify(args);
     if (pendingKey === key) {
@@ -778,13 +811,19 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       account = data.related_account;
       relatedRows = data.related;
       if (data.activity) activity = data.activity;
-      const choices = [['', '全部群'], ...(data.groups || activity.groups || []).map(row => [row.group_id, row.group_name && row.group_name !== row.group_id ? `${row.group_name}（${row.group_id}）` : String(row.group_id)])];
-      if (pickedGroup && !choices.some(([id]) => id === pickedGroup)) choices.push([pickedGroup, group.input.selectedOptions[0]?.text || pickedGroup]);
+      groupDirectory = new Map((data.groups || activity.groups || []).map(row => [String(row.group_id), row]));
+      const choices = [['', '全部群'], ...Array.from(groupDirectory, ([gid, row]) =>
+        [gid, groupName(row) + (row.group_name && row.group_name !== gid ? `（${gid}）` : '')])];
+      if (activeView !== 'activity' && pickedGroup && !choices.some(([id]) => id === pickedGroup)) {
+        choices.push([pickedGroup, group.input.selectedOptions[0]?.text || pickedGroup]);
+      }
       if (choices.length !== group.input.options.length || choices.some(([value, text], index) =>
         group.input.options[index].value !== value || group.input.options[index].text !== text)) {
         group.input.replaceChildren(...choices.map(([value, text]) => new Option(text, value)));
       }
       group.input.value = [...group.input.options].some(option => option.value === pickedGroup) ? pickedGroup : '';
+      group.input.title = group.input.selectedOptions[0]?.text || '';
+      updateOperationButtons();
       if (activeView === 'activity') renderActivity();
       if (activeView === 'related') renderRelated();
       if (!contextId && activeView === 'list') {
@@ -794,10 +833,12 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
           nextCursor = offset + data.items.length < messageLimit ? data.next_cursor : null;
           updatePager();
         }
-        const mode = offset ? '历史消息' : data.live ? '实时消息' : '接收服务未运行 · 本地历史';
+        const departed = groupDirectory.get(pickedGroup)?.departed;
+        const mode = offset || departed ? '历史消息' : data.live ? '实时消息' : '接收服务未运行 · 本地历史';
         const range = listOnly && messageLimit > HOME_PAGE_SIZE && data.items.length
           ? `第 ${offset + 1}–${offset + data.items.length} 条 · 范围 ${messageLimit} 条` : `${data.items.length} 条消息`;
-        status.textContent = `${mode} · ${range}` + (offset ? ' · 浏览历史时暂停自动刷新' : '')
+        status.textContent = `${mode} · ${range}` + (departed ? ' · 当前账号已退出该群' : '')
+          + (offset ? ' · 浏览历史时暂停自动刷新' : '')
           + (data.keyword_error ? ` · 关键词配置有误：${data.keyword_error}` : '');
         const refreshed = rows.find(row => row.id === selectedId);
         if (refreshed && JSON.stringify(selectedDetails) !== JSON.stringify(refreshed)) {
@@ -825,6 +866,10 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     keywordOffset = 0;
     pageCursors.length = 0;
     nextCursor = null;
+    if (group.input.value !== inspectedGroup) inspectedGroup = '';
+    showLeaveNote('');
+    if (listOnly && group.input.value) initJob();
+    updateOperationButtons();
     if (listOnly) {
       messageGrid.wrap.scrollTop = 0;
       updatePager();
@@ -838,7 +883,14 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   function updateOperationButtons() {
     const running = job?.state === 'running';
     send.disabled = Boolean(operationBusy || running);
-    leave.disabled = Boolean(operationBusy || running || !groupForTrend);
+    const gid = group.input.value;
+    const item = groupDirectory.get(gid);
+    leave.hidden = listOnly && !gid;
+    backActivity.hidden = !listOnly || !gid || inspectedGroup !== gid;
+    leave.textContent = item?.departed ? '已退出' : listOnly ? '退出此群…' : '退出所选群…';
+    leave.disabled = Boolean(operationBusy || running || !item || item.departed);
+    leave.title = !gid ? '先选择一个具体的群' : item?.departed ? '当前账号已退出，历史消息可继续查看' :
+      operationBusy ? '正在核对群操作状态' : running ? '等待当前群操作结束' : `核对并退出 ${item?.group_name || gid}（${gid}）`;
     compose.disabled = Boolean(operationBusy || running);
     stop.disabled = Boolean(operationBusy || !running);
     history.disabled = operationBusy;
@@ -857,6 +909,16 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     fill(results, (job?.groups || []).map(row => ({ id: row.group_id,
       cells: [row.group_name, row.group_id, OPERATION_LABELS[row.state] || row.state, row.error || row.note || row.message_id || ''],
     })), '没有逐群结果');
+    const target = job?.kind === 'leave' ? job.groups[0] : null;
+    if (target && target.group_id === group.input.value && (job.id === observedLeave || running)) {
+      observedLeave = job.id;
+      showLeaveNote(`${target.group_name}（${target.group_id}） · ${job.note || OPERATION_LABELS[target.state] || target.state}`,
+        target.state === 'unknown' || target.state === 'left');
+      if (target.state === 'departed' && refreshedLeave !== job.id) {
+        refreshedLeave = job.id;
+        void refresh(true);
+      }
+    }
     updateOperationButtons();
     if (running && !response.offline) jobTimer = setTimeout(() => loadJob(job.id), 700);
   }
@@ -867,22 +929,29 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     try {
       const response = await app.call('messages.group-status', { job_id: id });
       if (disposed || version !== jobVersion) return;
-      const finishedLeave = job?.id === response.result?.id && job?.state === 'running'
-        && response.result.kind === 'leave' && response.result.groups.some(row => row.state === 'cleaned');
       renderJob(response);
-      if (finishedLeave) changeFilter();
+      if (id && id === observedLeave && !response.result) showLeaveNote('暂未读到本次退群结果，请核对 QQ 或重新同步群列表。', true);
     } catch (error) {
       if (disposed || version !== jobVersion) return;
       operationStatus.textContent = `未能读取群操作结果：${error.message || error}`;
+      if (observedLeave && id === observedLeave) showLeaveNote(operationStatus.textContent, true);
       // 连接失败后仅允许人工读取持久化结果，不擅自重新提交任务。
       job = null;
       updateOperationButtons();
     }
   }
 
+  function showLeaveNote(text, canRead = false) {
+    leaveNote.textContent = text;
+    leaveNote.hidden = !text;
+    readLeave.hidden = !canRead;
+  }
+
   async function showOperation(kind) {
     if (operationBusy || job?.state === 'running') return;
     const broadcast = kind === 'broadcast';
+    const gid = group.input.value, expectedAccount = account;
+    if (!broadcast && (!groupDirectory.has(gid) || groupDirectory.get(gid).departed)) return;
     if (broadcast && !interval.reportValidity()) return;
     if (broadcast && !compose.value.trim()) {
       app.notify('请输入要群发的正文');
@@ -894,13 +963,38 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     clearTimeout(jobTimer);
     updateOperationButtons();
     operationStatus.textContent = '正在核对账号与群范围…';
+    let dialog;
     try {
+      if (!broadcast) {
+        const target = groupDirectory.get(gid);
+        dialog = makeDialog(page, '核对退群信息');
+        dialog.append(node('p', `${groupName(target)}（${gid}）`),
+          node('p', '正在向协议端核对当前 QQ、群成员身份和退出权限…'),
+          control('取消', () => { showLeaveNote('已取消退群预览'); dialog.close(); }));
+        dialog.addEventListener('cancel', () => showLeaveNote('已取消退群预览'), {once: true});
+        dialog.showModal();
+        showLeaveNote('正在核对退群信息…');
+      }
       const response = await app.call('messages.group-preview', broadcast
         ? { kind, text: compose.value, interval_seconds: Number(interval.value) }
-        : { kind, group_id: groupForTrend });
+        : { kind, group_id: gid });
       if (disposed) return;
+      if (!broadcast && !dialog.open) {
+        operationBusy = false;
+        updateOperationButtons();
+        showLeaveNote('已取消退群预览');
+        return;
+      }
       const preview = response.result;
-      const dialog = makeDialog(page, broadcast ? '二次确认群发' : '二次确认退群');
+      if (broadcast) {
+        dialog = makeDialog(page, '二次确认群发');
+      } else {
+        if (preview.history_policy !== 'retain') throw new Error('当前接收服务没有承诺保留历史，请重新打开新版并启动接收服务后再退出。');
+        if (preview.kind !== 'leave' || preview.groups.length !== 1 || String(preview.groups[0].group_id) !== gid ||
+            (expectedAccount && String(preview.account) !== expectedAccount)) throw new Error('待确认的账号或群已变化，请重新预览。');
+        dialog.replaceChildren(node('h2', '二次确认退群'));
+        showLeaveNote('请核对账号和群号后确认');
+      }
       dialog.append(node('p', `操作账号：QQ ${preview.account}`));
       if (preview.excluded.length) dialog.append(node('p', `不在当前账号群列表中：${preview.excluded.join('、')}`, 'msgx-muted'));
       const checkboxes = [];
@@ -918,9 +1012,9 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       } else {
         const target = preview.groups[0];
         dialog.append(node('h3', `${target.group_name}（${target.group_id}）`),
-          node('p', `退出后清理本地该群全部账号的消息（当前 ${preview.message_count} 条）及 OCR、图片语义记录。已生成的报告、批注、费用记录和原图继续保留。`));
+          node('p', `确认后将通过 QQ 协议退出该群。当前账号标记为「已退出」，本机的 ${preview.message_count} 条历史消息、图片与 OCR、报告及批注继续保留。`));
       }
-      const ack = toggle(broadcast ? '我已核对账号、勾选的全部群号与正文' : '我已核对账号、群号及清理范围');
+      const ack = toggle(broadcast ? '我已核对账号、勾选的全部群号与正文' : '我已核对退出的账号和群号');
       const actions = node('div', null, 'toolbar msgx-toolbar');
       const chosen = () => checkboxes.filter(input => input.checked).map(input => input.value);
       let submitting = false;
@@ -930,7 +1024,11 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
         submitting = true;
         submit.disabled = true;
         dialog.close();
-        switchView('broadcast');
+        if (broadcast) switchView('broadcast');
+        else {
+          observedLeave = preview.token;
+          showLeaveNote('正在提交退群并等待 QQ 确认…');
+        }
         operationStatus.textContent = '正在执行已确认的群操作…';
         try {
           const body = { token: preview.token, confirmed: true };
@@ -939,11 +1037,11 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
           if (disposed) return;
           if (result.preference_warning) app.notify(result.preference_warning);
           renderJob(result);
-          if (job?.kind === 'leave' && job.groups.some(row => row.state === 'cleaned')) changeFilter();
         } catch (error) {
           if (!disposed) {
             operationStatus.textContent = `提交结果需核对：${error.message || error}`;
-            app.notify('请读取最近操作记录核对执行结果');
+            if (broadcast) app.notify('请读取最近操作记录核对执行结果');
+            else showLeaveNote(operationStatus.textContent, true);
           }
         } finally {
           operationBusy = false;
@@ -953,7 +1051,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       function updateSelection() {
         const count = chosen().length;
         submit.disabled = !ack.input.checked || (broadcast && !count);
-        submit.textContent = broadcast ? `确认发送至 ${count} 个群` : '确认退出并清理消息';
+        submit.textContent = broadcast ? `确认发送至 ${count} 个群` : '确认退出该群';
       }
       ack.input.onchange = updateSelection;
       for (const input of checkboxes) input.onchange = () => {
@@ -967,21 +1065,36 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
         if (!submitting) {
           operationBusy = false;
           operationStatus.textContent = '已取消群操作';
+          if (!broadcast) showLeaveNote('已取消退群');
           updateOperationButtons();
         }
       }, { once: true });
       updateSelection();
-      dialog.showModal();
+      if (broadcast) dialog.showModal();
     } catch (error) {
+      if (disposed) return;
       operationBusy = false;
       operationStatus.textContent = error.message || String(error);
+      if (!broadcast) {
+        if (dialog?.open) {
+          showLeaveNote(operationStatus.textContent);
+          dialog.replaceChildren(node('h2', '退群预览未完成'), node('p', operationStatus.textContent), control('关闭', () => dialog.close()));
+        } else if (dialog && !dialog.isConnected) {
+          showLeaveNote('已取消退群预览');
+          return;
+        } else showLeaveNote(operationStatus.textContent);
+      }
       updateOperationButtons();
-      reportError(error);
+      if (broadcast) reportError(error);
     }
   }
 
   filter.input.onchange = changeFilter;
-  group.input.onchange = () => { highlight.group = group.input.value; changeFilter(); };
+  group.input.onchange = () => {
+    highlight.group = group.input.value;
+    if (activeView === 'activity') groupForTrend = group.input.value;
+    changeFilter();
+  };
   limit.onchange = () => {
     const value = limit.valueAsNumber;
     if (!Number.isSafeInteger(value) || value < 1 || (!listOnly && value > HOME_PAGE_SIZE)) {
@@ -1007,7 +1120,8 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   return () => {
     app.state[stateKey] = {
       activeView, contextId, selectedId, trend: groupForTrend, ascending, keywordOffset,
-      filter: filter.input.value, group: group.input.value, sender, auto: auto.input.checked,
+      filter: filter.input.value, group: group.input.value, groupLabel: group.input.selectedOptions[0]?.text,
+      inspectedGroup, sender, auto: auto.input.checked,
       limit: messageLimit, pageCursors, period: period.input.value, draft: compose.value, interval: interval.value, imageBusy,
     };
     disposed = true;

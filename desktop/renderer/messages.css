@@ -30,6 +30,9 @@
 .msgx-table th { position: sticky; top: 0; z-index: 1; background: var(--panel); white-space: nowrap; }
 .msgx-table td { border-bottom: 1px solid var(--border); line-height: 1.35; }
 .msgx-table td:first-child { white-space: nowrap; }
+.msgx-view-activity tbody tr[data-key] { cursor: pointer; }
+.msgx-view-activity tbody tr[data-key]:hover { background: var(--surface); }
+.msgx-view-activity td:nth-child(2), .msgx-view-activity td:last-child { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .msgx-table td button, .msgx-table th button { border: 0; padding: 3px 0; background: transparent; text-align: left; color: inherit; font: inherit; min-width: 3.5em; }
 .msgx-table td button:hover, .msgx-table th button:hover { text-decoration: underline; }
 .msgx-table .msgx-empty { text-align: center; color: var(--muted); padding: 24px; }

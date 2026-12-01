@@ -51,6 +51,11 @@ async function run() {
     'api:', '  provider: "Electron fixture"', '  base_url: https://electron-fixture.invalid/v1',
     '  model: fixture-model'
   ].join('\n'))
+  if (process.argv.includes('--groups-only')) {
+    await fs.mkdir(path.join(isolated, '.ui'), { recursive: true })
+    await fs.writeFile(path.join(isolated, '.ui', 'preferences.yaml'),
+      'qq_account: "100001"\ngroups: ["90001", "90002"]\n', { flag: 'wx' })
+  }
   const gui = spawn(runtime, [desktop, '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0'], {
     env, cwd: root, windowsHide: false, stdio: ['ignore', 'ignore', 'pipe'],
   })
@@ -131,14 +136,16 @@ async function run() {
     await wait(() => evaluate("document.querySelectorAll('#navigation button').length === 6"), '主导航未构建')
     const checkReader = () => require('./electron_reader_smoke.cjs')(
       evaluate, capture, frameValue, text => send('Input.insertText', {text}))
-    if (process.argv.includes('--reader-only')) {
+    if (process.argv.includes('--reader-only') || process.argv.includes('--groups-only')) {
       await evaluate("window.msgx.call('status.start')")
       await wait(() => evaluate("window.msgx.call('status.read').then(s=>s.health?.ok)"), '隔离接收服务未就绪')
-      console.log(await checkReader())
+      console.log(process.argv.includes('--groups-only')
+        ? await require('./electron_group_leave_smoke.cjs')(evaluate, capture, ws, wait)
+        : await checkReader())
       await evaluate("window.msgx.call('status.stop')")
       await wait(() => evaluate("window.msgx.call('status.read').then(s=>!s.serviceRunning)"), '隔离服务未退出')
       void send('Page.close')
-      await Promise.race([exited, pause(5000).then(() => { if (gui.exitCode == null) throw Error('阅读验收窗口未退出') })])
+      await Promise.race([exited, pause(5000).then(() => { if (gui.exitCode == null) throw Error('专项验收窗口未退出') })])
       return
     }
     assert.equal(await evaluate("window.msgx.call('desktop.update.status').then(s => s.phase)"), 'unavailable')
