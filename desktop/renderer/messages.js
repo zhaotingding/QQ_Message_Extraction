@@ -239,7 +239,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   let selectedId = null;
   let selectedDetails;
   let contextId = null;
-  let groupForTrend = saved.trend || '';
+  let lastActivityRow = '';
   let inspectedGroup = listOnly ? saved.inspectedGroup || '' : '';
   let groupDirectory = new Map();
   let observedLeave = '', refreshedLeave = '';
@@ -338,7 +338,10 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
 
   const activitySummary = node('p', null, 'msgx-muted');
   const period = choice('趋势天数', [['7', '7'], ['14', '14'], ['30', '30']], saved.period || '14');
-  period.input.onchange = () => refresh(true);
+  period.input.onchange = () => {
+    renderActivity();
+    void refresh(true);
+  };
   const leave = control('退出所选群…', () => showOperation('leave'));
   const leaveNote = node('p', '', 'msgx-muted');
   leaveNote.setAttribute('role', 'status');
@@ -369,7 +372,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   activityView.append(activityGrid.wrap, trendLabel, trendCanvas, trendNote);
   activityGrid.body.addEventListener('click', event => {
     const tr = event.target.closest('tr[data-key]');
-    if (tr && !event.target.closest('button')) inspectGroup(tr.dataset.key);
+    if (tr) activateActivityRow(tr.dataset.key);
   });
 
   const relatedNote = node('p', null, 'msgx-muted');
@@ -429,6 +432,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   }
 
   function switchView(id, fetch = true) {
+    if (id !== activeView) lastActivityRow = '';
     if (id !== 'list' && contextId) {
       contextVersion++;
       contextId = null;
@@ -645,11 +649,17 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     })), '没有与当前 QQ 相关的消息');
   }
 
-  function inspectGroup(id) {
-    const item = (activity.groups || []).find(g => String(g.group_id) === String(id));
+  function activateActivityRow(gid) {
+    const item = groupDirectory.get(gid);
     if (!item) return;
-    const gid = String(item.group_id);
-    groupForTrend = group.input.value = gid;
+    // 默认展示和下拉选群只决定曲线。只有在榜内再次点同一个群才打开消息。
+    if (lastActivityRow !== gid || group.input.value !== gid) {
+      lastActivityRow = gid;
+      group.input.value = gid;
+      highlight.group = gid;
+      changeFilter();
+      return;
+    }
     app.state.homeMessages = {...app.state.homeMessages, group: gid, groupLabel: groupName(item), inspectedGroup: gid,
       sender: null, filter: 'all', pageCursors: [], contextId: null, selectedId: null};
     void app.navigate('status');
@@ -659,21 +669,24 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     const groups = activity.groups || [];
     const sorted = ascending ? [...groups].reverse() : groups;
     const trend = activity.trend || {};
-    if (!groupForTrend || !groups.some(row => row.group_id === groupForTrend)) groupForTrend = trend.group_id || '';
+    const selectedGroup = group.input.value || trend.group_id;
+    const hasTrend = !!trend.group_id && trend.group_id === selectedGroup && trend.days === Number(period.input.value);
     activitySummary.textContent = activity.date
       ? `${activity.date} · ${groups.length} 个群 · 今日有效消息 ${groups.reduce((sum, row) => sum + row.count, 0)} 条`
       : '没有可统计的活动记录';
     fill(activityGrid, sorted.map(row => ({
-      id: row.group_id, className: row.group_id === groupForTrend ? 'msgx-selected-row' : '',
+      id: row.group_id, className: row.group_id === selectedGroup ? 'msgx-selected-row' : '',
       cells: [
-        Object.assign(control(groupName(row), () => inspectGroup(row.group_id)), {title: `查看该群消息（${row.group_id}）`}),
+        Object.assign(node('button', groupName(row)), {type: 'button', title: `${groupName(row)}（${row.group_id}）· 点一下看趋势，再点看消息`}),
         row.group_id, row.count, row.count3, row.count7, row.count30,
         Number(row.score).toFixed(2), formatTime(row.last_ts),
       ],
     })), '没有可显示的群');
-    trendLabel.textContent = trend.group_id ? `${trend.group_name || trend.group_id} · 近 ${trend.days} 天` : '';
-    trendCanvas.hidden = !trend.group_id;
-    trendNote.textContent = trend.note || '';
+    const trendName = trend.group_name ? `${trend.group_name}（${trend.group_id}）` : trend.group_id;
+    trendLabel.textContent = hasTrend ? `${trendName} · 近 ${trend.days} 天` :
+      selectedGroup ? `正在读取群 ${selectedGroup} 的活跃趋势…` : '';
+    trendCanvas.hidden = !hasTrend;
+    trendNote.textContent = hasTrend ? trend.note || '' : '';
     if (!trendCanvas.hidden && activeView === 'activity') drawTrend(trendCanvas, trend);
     updateOperationButtons();
   }
@@ -793,7 +806,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     const take = listOnly ? Math.min(HOME_PAGE_SIZE, messageLimit - offset) : messageLimit;
     const args = {view: activeView, sender_id: sender?.id || '', limit: take,
       images: filter.input.value === 'images', group_id: pickedGroup,
-      activity_group: groupForTrend, activity_days: Number(period.input.value)};
+      activity_group: pickedGroup, activity_days: Number(period.input.value)};
     if (listOnly && pickedGroup && pickedGroup === inspectedGroup) args.member_history = true;
     if (pageCursors.length) args.before = pageCursors.at(-1);
     const key = JSON.stringify(args);
@@ -848,7 +861,10 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       }
       if (activeView === 'activity' || activeView === 'related') status.textContent = '';
     } catch (error) {
-      if (!disposed && token === loadVersion) status.textContent = `刷新失败：${error.message || error}`;
+      if (!disposed && token === loadVersion) {
+        status.textContent = `刷新失败：${error.message || error}`;
+        if (activeView === 'activity' && trendCanvas.hidden) trendLabel.textContent = '';
+      }
     } finally {
       if (token === loadVersion) {
         pendingKey = '';
@@ -877,6 +893,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     backLive.hidden = true;
     renderDetails();
     renderFilters();
+    if (activeView === 'activity') renderActivity();
     refresh(true);
   }
 
@@ -1091,8 +1108,8 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
 
   filter.input.onchange = changeFilter;
   group.input.onchange = () => {
+    lastActivityRow = '';
     highlight.group = group.input.value;
-    if (activeView === 'activity') groupForTrend = group.input.value;
     changeFilter();
   };
   limit.onchange = () => {
@@ -1119,7 +1136,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   }, 3000);
   return () => {
     app.state[stateKey] = {
-      activeView, contextId, selectedId, trend: groupForTrend, ascending, keywordOffset,
+      activeView, contextId, selectedId, ascending, keywordOffset,
       filter: filter.input.value, group: group.input.value, groupLabel: group.input.selectedOptions[0]?.text,
       inspectedGroup, sender, auto: auto.input.checked,
       limit: messageLimit, pageCursors, period: period.input.value, draft: compose.value, interval: interval.value, imageBusy,

@@ -42,8 +42,50 @@ module.exports = async function checkGroupLeave(evaluate, capture, port, wait) {
     await evaluate("document.querySelector('[data-page=messages]').click(); true")
     const row = "document.querySelector('.msgx-view-activity tr[data-key=\"90002\"]')"
     await until(`${row}?.textContent.includes('隔离同名群')`, '活跃榜未出现同名群')
+    const activity = '#page-messages .msgx-view-activity'
+    const clickRow = (gid, cell) => evaluate(`document.querySelector('${activity} tr[data-key="${gid}"] ${cell}').click(); true`)
+    const checkTrend = async (gid, days = 14) => {
+      const expected = await evaluate(`window.msgx.call('messages.recent',
+        {view:'activity', activity_group:'${gid}', activity_days:${days}}).then(({activity:{trend}})=>
+          trend.dates.map((d,i)=>d+'：'+trend.counts[i]+' 条').join('，'))`)
+      await until(`(() => {
+        const view=document.querySelector('${activity}'), chart=view?.querySelector('canvas');
+        return view?.offsetWidth && chart?.offsetWidth && chart.getAttribute('aria-label')===${JSON.stringify(expected)}
+          && chart.previousElementSibling.textContent.includes('${gid}')
+          && view.querySelector('tr.msgx-selected-row')?.dataset.key==='${gid}'
+          && document.querySelector('#page-messages .msgx-toolbar select option:checked[value="${gid}"]');
+      })()`, '排行选中行、群下拉框与趋势曲线未同步到 '+gid)
+    }
     assert.ok(await evaluate("[...document.querySelectorAll('.msgx-view-activity button')].find(b=>b.textContent==='退出所选群…').disabled"),
       '自动选出的趋势群不能成为默认退群对象')
+    const defaultGroup = await evaluate(`document.querySelector('${activity} .msgx-selected-row').dataset.key`)
+    await clickRow(defaultGroup, 'button')
+    assert.ok(await evaluate(`!!document.querySelector('${activity}')?.offsetWidth`), '第一次点默认趋势群就跳离活跃榜')
+    await checkTrend(defaultGroup)
+    const otherGroup = defaultGroup === '90002' ? '90001' : '90002'
+    await clickRow(otherGroup, 'td:nth-child(3)')
+    await checkTrend(otherGroup)
+    await evaluate(`const period=document.querySelector('${activity} select'); period.value='7'; period.dispatchEvent(new Event('change')); true`)
+    // 连点不同群会产生在途查询，最后一行应决定图表和下一次点击的目标。
+    await evaluate(`for (const gid of ['${defaultGroup}','${otherGroup}']) {
+      document.querySelector('${activity} tr[data-key="'+gid+'"]').cells[2].click();
+    } true`)
+    await checkTrend(otherGroup,7)
+    await capture('activity-selected-trend.png')
+    // 等待真实自动刷新重绘，随后第二次点击仍应打开这个同名群。
+    await evaluate(`new Promise((resolve,reject)=>{
+      const body=document.querySelector('${activity} tbody');
+      const observer=new MutationObserver(()=>{observer.disconnect();clearTimeout(timer);resolve(true)});
+      const timer=setTimeout(()=>{observer.disconnect();reject(Error('未等到活跃榜自动刷新'))},9000);
+      observer.observe(body,{childList:true});
+    })`)
+    await checkTrend(otherGroup,7)
+    await clickRow(otherGroup, 'button')
+    await until(`document.querySelector('.home-feed option:checked[value="${otherGroup}"]') &&
+      [...document.querySelectorAll('.home-feed [data-identity=group]')].some(b=>b.dataset.id==='${otherGroup}')`, '再点同群未按群号打开主页')
+    await capture('activity-group-messages.png')
+    await click('.home-feed button','返回群活跃度')
+    await checkTrend(otherGroup,7)
     await evaluate("const g=[...document.querySelectorAll('#page-messages .msgx-toolbar select')].find(s=>[...s.options].some(o=>o.value==='90002'));g.value='90002';g.dispatchEvent(new Event('change'));true")
     await click('.msgx-view-activity button','退出所选群…')
     await until("document.querySelector('dialog[open]')?.textContent.includes('正在向协议端核对')", '点击后未即时显示核对进度')
@@ -59,7 +101,9 @@ module.exports = async function checkGroupLeave(evaluate, capture, port, wait) {
     assert.equal(writes.length,0)
     role = 'member'
     await evaluate(`${row}.cells[2].click(); true`)
-    await until("document.querySelector('#page-status .home-feed select option:checked[value=\"90002\"]') && document.querySelectorAll('.home-feed [data-identity=group]').length>0", '点击活跃度数值未进入目标群主页')
+    await checkTrend('90002',7)
+    await clickRow('90002', 'button')
+    await until("document.querySelector('#page-status .home-feed select option:checked[value=\"90002\"]') && document.querySelectorAll('.home-feed [data-identity=group]').length>0", '第二次点击未进入目标群主页')
     assert.ok(await evaluate("[...document.querySelectorAll('.home-feed [data-identity=group]')].every(b=>b.dataset.id==='90002')"))
     const previous = await history()
     await until("[...document.querySelectorAll('.home-feed button')].some(b=>b.textContent==='退出此群…' && !b.disabled)", '主页退群按钮未就绪')
@@ -109,7 +153,7 @@ module.exports = async function checkGroupLeave(evaluate, capture, port, wait) {
       } finally {clean(); host.remove();}
     })()`)
     assert.deepEqual(legacy,{blocked:true,canConfirm:false,confirmations:0})
-    return '活跃度按群号跳主页、即时退群反馈、取消和群主拦截、单次确认、历史与 OCR 保留、手机退群与重入、旧服务兼容保护通过'
+    return '活跃榜首次点行切换折线、刷新后再点按群号进入主页、返回保留趋势、即时退群反馈、取消和群主拦截、历史留存、手机退群与重入通过'
   } finally {
     peer.close()
   }
