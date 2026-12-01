@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from msgx import prefs
-from msgx.message_keywords import compile_rules, keyword_preview, matching_message
+from msgx.message_keywords import compile_rules, detail_marks, keyword_preview, matching_message
 from msgx.ui.common import open_path
 
 
@@ -47,13 +47,21 @@ def _recent(ctx, payload):
         cfg = ctx.service_cfg if live and ctx.service_cfg else ctx.cfg
         account = str(cfg["napcat"].get("account") or "")
         data = {"items": [], "related": [], "groups": [], "related_account": account, "live": live}
+        cursor = payload.get("before") if view == "list" else None
+        before = (float(cursor["ts"]), int(cursor["id"])) if cursor is not None else None
+        data["next_cursor"] = None
         try:
             with ctx.read_store(cfg) as store:
                 store.conn.execute("BEGIN")  # 消息、逐图信息和选群范围取自同一 WAL 快照。
                 if view == "list" or account:
-                    data["items" if view == "list" else "related"] = store.recent_messages(
-                        limit, images_only=images_only, group_id=group, sender_id=sender,
-                        account=account, related_only=view == "related")
+                    fetch_limit = limit + 1 if view == "list" else limit
+                    rows = store.recent_messages(
+                        fetch_limit, images_only=images_only, group_id=group, sender_id=sender,
+                        account=account, related_only=view == "related", before=before)
+                    if len(rows) > limit:
+                        last = rows[limit - 1]
+                        data["next_cursor"] = {"ts": last["ts"], "id": last["id"]}
+                    data["items" if view == "list" else "related"] = rows[:limit]
                 data["groups"] = store.message_group_choices(account, cfg["watch"].get("groups"))
         except FileNotFoundError:
             pass
@@ -108,6 +116,9 @@ def _open_image(ctx, payload):
 def handle(ctx, action, payload):
     if action == "messages.recent":
         return _recent(ctx, payload)
+    if action == "messages.detail-marks":
+        rules = compile_rules(_saved_rules(ctx))
+        return [detail_marks(rules, field) for field in payload["fields"]]
     if action == "messages.rules-read":
         return {"rules": _saved_rules(ctx)}
     if action == "messages.rules-save":

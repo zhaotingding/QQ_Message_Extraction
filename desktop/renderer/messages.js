@@ -5,6 +5,7 @@ const OPERATION_LABELS = {
   unknown: '结果未知', failed: '明确失败', not_sent: '未发送',
   left: '已退群，清理未完成', cleaned: '已退群并清理',
 };
+const HOME_PAGE_SIZE = 300;
 const time = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
@@ -74,13 +75,18 @@ function mediaLabel(row) {
 }
 
 // 匹配及截取在 Python 完成，浏览器仅将命中片段作为纯文本标绿。
+function markedText(parts) {
+  const fragment = document.createDocumentFragment();
+  for (const [text, hit] of parts) {
+    fragment.append(hit ? node('mark', text) : document.createTextNode(text));
+  }
+  return fragment;
+}
+
 function keywordExcerpt(row, action) {
   const item = control('', action);
   item.className = 'keyword-excerpt';
-  const parts = row.keyword_excerpt || [[snippet(row), false]];
-  for (const [text, hit] of parts) {
-    item.append(hit ? node('mark', text) : document.createTextNode(text));
-  }
+  item.append(markedText(row.keyword_excerpt || [[snippet(row), false]]));
   item.title = item.textContent;
   return item;
 }
@@ -248,6 +254,9 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   let jobInitialized = false;
   let jobVersion = 0;
   let jobTimer;
+  let messageLimit = Number(saved.limit) || 200;
+  const pageCursors = listOnly ? [...(saved.pageCursors || [])] : [];
+  let nextCursor = null;
   const page = node('section', null, 'msgx-messages');
   container.append(page);
 
@@ -268,8 +277,8 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   const limit = node('input');
   limit.type = 'number';
   limit.min = 1;
-  limit.max = 300;
-  limit.value = saved.limit || 200;
+  if (!listOnly) limit.max = HOME_PAGE_SIZE;
+  limit.value = messageLimit;
   limit.className = 'msgx-limit';
   const countLabel = node('label', '条数');
   countLabel.append(limit);
@@ -280,6 +289,15 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   status.setAttribute('aria-live', 'polite');
   const toolbar = node('div', null, 'toolbar msgx-toolbar');
   toolbar.append(auto.label, refreshButton, countLabel, filter.label, group.label, senderChip, clearFilters, backLive);
+  const pager = node('span', null, 'msgx-page-buttons');
+  const newer = control('较新一页', () => openPage(pageCursors.length - 1));
+  const older = control('较早一页', () => openPage(pageCursors.length + 1));
+  const latest = control('回到最新', () => openPage(0));
+  if (listOnly) {
+    pager.append(newer, older, latest);
+    toolbar.append(pager);
+    updatePager();
+  }
 
   const messageGrid = grid(['时间', '群', '发送者', '内容', '图片与识别']);
   messageGrid.wrap.classList.add('msgx-current');
@@ -463,6 +481,31 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     })), '没有符合筛选条件的消息');
   }
 
+  function updatePager() {
+    pager.hidden = messageLimit <= HOME_PAGE_SIZE;
+    newer.disabled = !pageCursors.length;
+    older.disabled = !nextCursor;
+    latest.hidden = pageCursors.length < 2;
+  }
+
+  function openPage(index) {
+    if (index < 0) return;
+    if (index > pageCursors.length) {
+      if (!nextCursor) return;
+      pageCursors.push(nextCursor);
+    } else {
+      pageCursors.length = index;
+    }
+    nextCursor = null;
+    updatePager();
+    selectedId = selectedDetails = null;
+    renderDetails();
+    messageGrid.wrap.scrollTop = 0;
+    status.textContent = index ? '正在读取历史消息…' : '正在读取最新消息…';
+    fill(messageGrid, [], '正在读取消息…');
+    void refresh(true);
+  }
+
   function select(row) {
     selectedId = row.id;
     selectedDetails = row;
@@ -514,12 +557,18 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       return;
     }
     const row = selectedDetails;
+    const fields = [];
+    function fullText(value, empty, className) {
+      const element = node('pre', value || empty, className);
+      if (value) fields.push(element);
+      return element;
+    }
     const metadata = [groupName(row), formatTime(row.ts)].filter(Boolean);
     const header = node('div', null, 'msgx-detail-header');
     header.append(node('strong', row.sender_name || '未知发送者'), node('p', metadata.join(' · '), 'msgx-muted'));
     const receiver = row.receiver_accounts || row.received_by;
     if (receiver) header.append(node('p', `接收账号 ${receiver}`, 'msgx-muted'));
-    details.replaceChildren(header, node('pre', row.text || '（无文本）', 'msgx-detail-body'));
+    details.replaceChildren(header, fullText(row.text, '（无文本）', 'msgx-detail-body'));
     if (row.keyword_matches?.length) details.append(node('p', `命中：${row.keyword_matches.join('、')}`, 'msgx-muted'));
     const images = row.image_id || !row.images?.length ? (row.has_media ? [row] : []) : row.images;
     images.forEach((image, index) => {
@@ -541,8 +590,8 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
         controls.append(vision, include.label);
         details.append(controls);
       }
-      details.append(node('h4', 'OCR'), node('pre', image.ocr_text || '（无文字）'),
-        node('h4', '图片语义'), node('pre', image.vision_text || '（尚未生成）'));
+      details.append(node('h4', 'OCR'), fullText(image.ocr_text, '（无文字）'),
+        node('h4', '图片语义'), fullText(image.vision_text, '（尚未生成）'));
       if (image.screen_state === 'done' || image.screen_state === 'blocked') {
         details.append(node('p', `本地重要度 ${image.screen_score || 0}/100 · ${image.screen_reason || '未提供理由'}`, 'msgx-muted'));
       }
@@ -550,6 +599,17 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       if (image.auto_state === 'unknown') details.append(node('p', '自动分析结果未知，请核对记录', 'msgx-muted'));
       if (image.vision_requested_at) details.append(node('p', `最近尝试图片识别：${formatTime(image.vision_requested_at)}`, 'msgx-muted'));
     });
+    // 使用屏幕上这条记录的完整字段，按当前规则匹配。切换选择后的旧结果不能修改新详情。
+    if (row.keyword_matches?.length && fields.length) {
+      void app.call('messages.detail-marks', {fields: fields.map(el => el.textContent)}).then(marked => {
+        if (disposed || !details.contains(fields[0])) return;
+        marked.forEach((parts, i) => {
+          if (parts.length) fields[i].replaceChildren(markedText(parts));
+        });
+      }).catch(error => {
+        if (details.contains(fields[0])) reportError(error);
+      });
+    }
   }
 
   function renderRelated() {
@@ -697,9 +757,12 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     if (activeView === 'keywords') return loadKeywords(force);
     if (contextId && activeView === 'list') return;
     const pickedGroup = group.input.value;
-    const args = {view: activeView, sender_id: sender?.id || '', limit: Number(limit.value || 200),
+    const offset = pageCursors.length * HOME_PAGE_SIZE;
+    const take = listOnly ? Math.min(HOME_PAGE_SIZE, messageLimit - offset) : messageLimit;
+    const args = {view: activeView, sender_id: sender?.id || '', limit: take,
       images: filter.input.value === 'images', group_id: pickedGroup,
       activity_group: groupForTrend, activity_days: Number(period.input.value)};
+    if (pageCursors.length) args.before = pageCursors.at(-1);
     const key = JSON.stringify(args);
     if (pendingKey === key) {
       if (force) refreshQueued = true;
@@ -727,7 +790,14 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       if (!contextId && activeView === 'list') {
         rows = expandImages(data.items);
         renderMessages();
-        status.textContent = `${data.live ? '实时消息' : '接收服务未运行 · 本地历史'} · ${data.items.length} 条消息`
+        if (listOnly) {
+          nextCursor = offset + data.items.length < messageLimit ? data.next_cursor : null;
+          updatePager();
+        }
+        const mode = offset ? '历史消息' : data.live ? '实时消息' : '接收服务未运行 · 本地历史';
+        const range = listOnly && messageLimit > HOME_PAGE_SIZE && data.items.length
+          ? `第 ${offset + 1}–${offset + data.items.length} 条 · 范围 ${messageLimit} 条` : `${data.items.length} 条消息`;
+        status.textContent = `${mode} · ${range}` + (offset ? ' · 浏览历史时暂停自动刷新' : '')
           + (data.keyword_error ? ` · 关键词配置有误：${data.keyword_error}` : '');
         const refreshed = rows.find(row => row.id === selectedId);
         if (refreshed && JSON.stringify(selectedDetails) !== JSON.stringify(refreshed)) {
@@ -753,6 +823,12 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     selectedId = null;
     selectedDetails = null;
     keywordOffset = 0;
+    pageCursors.length = 0;
+    nextCursor = null;
+    if (listOnly) {
+      messageGrid.wrap.scrollTop = 0;
+      updatePager();
+    }
     backLive.hidden = true;
     renderDetails();
     renderFilters();
@@ -906,7 +982,16 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
 
   filter.input.onchange = changeFilter;
   group.input.onchange = () => { highlight.group = group.input.value; changeFilter(); };
-  limit.onchange = changeFilter;
+  limit.onchange = () => {
+    const value = limit.valueAsNumber;
+    if (!Number.isSafeInteger(value) || value < 1 || (!listOnly && value > HOME_PAGE_SIZE)) {
+      limit.value = messageLimit;
+      app.notify(listOnly ? '条数须为正整数。' : `请输入 1 至 ${HOME_PAGE_SIZE} 之间的条数。`);
+      return;
+    }
+    messageLimit = value;
+    changeFilter();
+  };
   switchView(activeView, false);
   renderFilters();
   renderDetails();
@@ -915,7 +1000,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     if (!disposed && saved.contextId) return locate(saved.contextId, saved.selectedId);
   });
   const timer = setInterval(() => {
-    if (auto.input.checked && (liveAvailable || app.receiverRunning?.()) && !contextId && !document.hidden) {
+    if (auto.input.checked && (liveAvailable || app.receiverRunning?.()) && !contextId && !pageCursors.length && !document.hidden) {
       refresh();
     }
   }, 3000);
@@ -923,7 +1008,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     app.state[stateKey] = {
       activeView, contextId, selectedId, trend: groupForTrend, ascending, keywordOffset,
       filter: filter.input.value, group: group.input.value, sender, auto: auto.input.checked,
-      limit: limit.value, period: period.input.value, draft: compose.value, interval: interval.value, imageBusy,
+      limit: messageLimit, pageCursors, period: period.input.value, draft: compose.value, interval: interval.value, imageBusy,
     };
     disposed = true;
     clearInterval(timer);

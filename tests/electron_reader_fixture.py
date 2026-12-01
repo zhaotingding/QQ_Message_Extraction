@@ -47,6 +47,15 @@ def seed(root: Path) -> dict:
         store.conn.execute("UPDATE messages SET media_state='filtered' WHERE id=?", (photo,))
         store.conn.execute("UPDATE message_images SET media_state='filtered',ocr_text=? WHERE message_row=?",
                            ("图中是设备说明。" * 35 + "重置之后恢复。" * 25, photo))
+        # 首页第二页包含一条早于规则和服务启动的消息，详情三个字段分别提供真实命中。
+        for index in range(310):
+            store.insert_message(Msg(msg_id=f"older-page-{index}", group_id="90002", sender_id="100003",
+                sender_name="隔离群友", ts=now-(1600 if index < 300 else 5000)-index//3, text="历史分页验收"), bot_uin="100001")
+        archive = store.insert_message(Msg(msg_id="old-hit", group_id="90002", sender_id="100003",
+            sender_name="隔离群友", ts=now-4200, text="🧪 旧记录重置。" + "历史原文。" * 80 + "末尾再重置。",
+            msg_type="mixed", image_urls=["fixture:archive"]), bot_uin="100001")
+        store.conn.execute("UPDATE message_images SET media_state='filtered',ocr_text=?,vision_text=? WHERE message_row=?",
+                           ("旧图 OCR 标出重置。", "旧图语义包含重置。", archive))
         store.record_api_call(ts=now, purpose="摘要总结", source_ids=[msg_id], model="验收模型",
                               usage={"prompt_tokens": 10, "completion_tokens": 2},
                               cost_cny=0.0012, cost_usd=0.0001, status="ok", provider="OpenAI 官方",

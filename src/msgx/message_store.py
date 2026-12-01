@@ -412,7 +412,8 @@ class MessageStore:
 
     def recent_messages(self, limit: int = 60, images_only: bool = False, group_id: str = "",
                         account: str = "", related_only: bool = False,
-                        keyword_rules: tuple | None = None, offset: int = 0, row_ids=None, sender_id: str = "") -> list:
+                        keyword_rules: tuple | None = None, offset: int = 0, row_ids=None, sender_id: str = "",
+                        before: tuple[float, int] | None = None) -> list:
         """最近入库的消息（倒序）。带群名与图片处理状态，供界面直接展示。"""
         keyword_sql = ""
         if keyword_rules is not None:
@@ -427,6 +428,8 @@ class MessageStore:
         # 活动筛选才加入等值条件，使 SQLite 能按群或发送者的时间索引先定位，再取 LIMIT。
         identity_sql = (" AND m.group_id=?" if group_id else "") + (" AND m.sender_id=?" if sender_id else "")
         identities = tuple(value for value in (group_id, sender_id) if value)
+        # 以最后一条消息定位下一页，同秒消息再按主键区分。新入库消息不会挤动已翻过的边界。
+        page_sql = " AND (m.ts,m.id)<(?,?)" if before is not None else ""
         id_sql, id_params = "", ()
         if row_ids is not None:
             id_params = tuple(int(value) for value in row_ids)
@@ -449,9 +452,9 @@ class MessageStore:
                 " WHERE (?=0 OR EXISTS (SELECT 1 FROM message_images i WHERE i.message_row=m.id))"
                 " AND (?=0 OR (relation<>'' AND m.at_all=0))"
                 f" AND {sender_sql}"
-                + identity_sql + keyword_sql + id_sql + " ORDER BY m.ts DESC, m.id DESC LIMIT ? OFFSET ?",
+                + identity_sql + keyword_sql + id_sql + page_sql + " ORDER BY m.ts DESC, m.id DESC LIMIT ? OFFSET ?",
                 (account, account, account, account, account, int(images_only),
-                 int(related_only), *sender_params, *identities, *id_params, limit, offset),
+                 int(related_only), *sender_params, *identities, *id_params, *(before or ()), limit, offset),
             )
         )
         if not rows:

@@ -14,6 +14,41 @@ from msgx.store import Store
 
 
 class MessageListView(unittest.TestCase):
+    def test_old_page_uses_current_rules_and_cursor_survives_new_arrivals(self):
+        from msgx import prefs
+        with tempfile.TemporaryDirectory() as tmp, contextlib.closing(Store(Path(tmp) / "history.db")) as db:
+            db.conn.executemany("INSERT INTO messages(group_id,msg_id,sender_id,ts,text) VALUES('g',?,'s',?,?)",
+                                [(str(i), 1000 + i // 4, "旧消息重置" if i == 3 else "普通消息") for i in range(307)])
+            db.conn.execute("INSERT INTO messages(group_id,msg_id,sender_id,ts,text) VALUES('other','outside','s',1000,'重置')")
+            db.conn.commit()
+            prefs_file = Path(tmp) / "prefs.yaml"
+            prefs.update({"message_keywords": ["re:^(?!.*广告).*(?:重置|灰度)"]}, prefs_file)
+            cfg = {"napcat": {"account": ""}, "watch": {"groups": []}}
+
+            @contextlib.contextmanager
+            def read_store(_cfg=None):
+                reader = Store(db.db_path, readonly=True)
+                try:
+                    yield reader
+                finally:
+                    reader.close()
+            ctx = SimpleNamespace(cfg=cfg, service_cfg=cfg, service_running=True, prefs_file=prefs_file, read_store=read_store)
+            args = {"view": "list", "limit": 300, "group_id": "g", "sender_id": "s"}
+            first = messages_api.handle(ctx, "messages.recent", args)
+            self.assertEqual(len(first["items"]), 300)
+            self.assertIsNotNone(first["next_cursor"])
+            db.conn.execute("INSERT INTO messages(group_id,msg_id,sender_id,ts,text) VALUES('g','new','s',2000,'新消息重置')")
+            db.conn.commit()
+            second = messages_api.handle(ctx, "messages.recent", {**args, "before": first["next_cursor"]})
+            self.assertIsNone(second["next_cursor"])
+            self.assertEqual([r["id"] for r in second["items"]], list(range(7, 0, -1)))
+            self.assertTrue(set(r["id"] for r in first["items"]).isdisjoint(r["id"] for r in second["items"]))
+            self.assertIn(("重置", True), next(r for r in second["items"] if r["id"] == 4)["keyword_excerpt"])
+            fields = ["🧪" + "旧" * 450 + "重置，随后又重置", "广告也写重置", "OCR 检出灰度"]
+            parts = messages_api.handle(ctx, "messages.detail-marks", {"fields": fields})
+            self.assertEqual([[s for s, hit in field if hit] for field in parts], [["重置", "重置"], [], ["灰度"]])
+            self.assertEqual("".join(s for s, _ in parts[0]), fields[0])
+
     def test_highlights_use_each_images_own_text(self):
         from msgx.message_keywords import compile_rules
         rules = compile_rules(["re:^(?!.*广告).*(?:重置|)"])

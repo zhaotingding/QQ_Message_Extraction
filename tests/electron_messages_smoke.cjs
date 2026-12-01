@@ -52,9 +52,9 @@ module.exports = async function checkMessages(evaluate, capture) {
   await evaluate(`document.querySelector('dialog[open] textarea').value='re:^(?!.*广告).*(?:实时验收入库|重置|)'; true`);
   await click('保存并生效', 'dialog[open]');
   await wait(`[...document.querySelectorAll('.msgx-view-keywords .msgx-hit-row button')].some(b => b.textContent === 'Electron 实时验收入库')`, '关键词筛选未生效');
-  assert.deepEqual(await evaluate(`[...document.querySelectorAll('.msgx-view-keywords .keyword-label')].map(e=>e.textContent).sort()`), ['实时验收入库', '重置'].sort());
+  assert.deepEqual(await evaluate(`[...document.querySelectorAll('.msgx-view-keywords .keyword-label')].map(e=>e.textContent).sort()`), ['实时验收入库', '重置', '重置'].sort());
   const keywordHeights = await evaluate(`[...document.querySelectorAll('.msgx-view-keywords .msgx-hit-row')].map(r=>r.getBoundingClientRect().height)`);
-  assert.ok(keywordHeights.length === 2 && keywordHeights.every(h => h === keywordHeights[0] && h <= 32), '长 OCR 与短文本必须等高');
+  assert.ok(keywordHeights.length === 3 && keywordHeights.every(h => h === keywordHeights[0] && h <= 32), '长 OCR 与短文本必须等高');
   assert.ok(await evaluate(`[...document.querySelectorAll('.keyword-excerpt')].some(b=>b.title.includes('重置') && b.querySelector('mark'))`));
   if (capture) await capture('keyword-density.png');
   await evaluate(`[...document.querySelectorAll('.msgx-view-keywords .msgx-hit-row button')].find(b => b.textContent === 'Electron 实时验收入库').click(); true`);
@@ -65,6 +65,34 @@ module.exports = async function checkMessages(evaluate, capture) {
   await evaluate(`document.querySelector('[data-page="status"]').click(); true`);
   await wait(`[...document.querySelectorAll('.home-feed .msgx-current td:nth-child(4) mark')].some(m => m.textContent === '实时验收入库')`, '首页正文未标绿');
   assert.ok(await evaluate(`[...document.querySelectorAll('.home-feed mark')].every(m=>getComputedStyle(m).color !== getComputedStyle(m.parentElement).color)`));
+  const setRange = n => evaluate(`(() => {const i=document.querySelector('.home-feed .msgx-limit');
+    i.value=${n}; i.dispatchEvent(new Event('change')); return true;})()`);
+  await setRange(301);
+  await wait(`document.querySelector('.home-feed [aria-live]')?.textContent.includes('第 1–300 条 · 范围 301 条')`, '首页范围被截断');
+  await click('较早一页', '#page-status');
+  await wait(`document.querySelector('.home-feed [aria-live]')?.textContent.includes('第 301–301 条')`, '末页超出填写范围');
+  assert.equal(await evaluate(`document.querySelectorAll('.home-feed tbody tr').length`), 1);
+  await setRange(2000);
+  await wait(`document.querySelector('.home-feed [aria-live]')?.textContent.includes('第 1–300 条 · 范围 2000 条')`, '修改范围未回到最新页');
+  await click('较早一页', '#page-status');
+  const old = `[...document.querySelectorAll('.home-feed td:nth-child(4) button')].find(b=>b.textContent.includes('旧记录重置'))`;
+  await wait(`${old}?.querySelector('mark')?.textContent==='重置'`, '规则保存前入库的旧消息未标绿');
+  await evaluate(`(() => {const b=${old}; b.scrollIntoView({block:'center'}); b.click(); return true;})()`);
+  await wait(`document.querySelectorAll('.home-detail .msgx-detail-body mark').length === 2 &&
+    [...document.querySelectorAll('.home-detail pre mark')].filter(m=>m.textContent === '重置').length === 4`,
+    '旧消息完整正文、OCR 或语义中的命中未标绿');
+  assert.ok(await evaluate(`document.querySelector('.home-detail .msgx-detail-body').textContent.endsWith('末尾再重置。')`));
+  assert.ok(await evaluate(`(() => {
+    const mark=${old}.querySelector('mark'), box=mark.getBoundingClientRect(), grid=mark.closest('.msgx-current');
+    const ink=document.createElement('span'); ink.style.color='var(--keyword-ink)'; grid.append(ink);
+    const green=getComputedStyle(ink).color; ink.remove();
+    return box.top >= grid.querySelector('thead').getBoundingClientRect().bottom && box.bottom <= grid.getBoundingClientRect().bottom &&
+      [mark,...document.querySelectorAll('.home-detail pre mark')].every(m=>getComputedStyle(m).color===green);
+  })()`), '翻到旧消息时，列表可见范围和详情必须使用关键词绿色');
+  if (capture) await capture('home-history-keywords.png');
+  await click('较新一页', '#page-status');
+  await wait(`document.querySelector('.home-feed [aria-live]')?.textContent.includes('实时消息 · 第 1–300 条')`, '未恢复实时页');
+  await setRange(200);
   await evaluate(`document.querySelector('[data-page="messages"]').click(); true`);
 
   const result = await evaluate(`(async () => {

@@ -50,7 +50,8 @@
   display: block; width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .msgx-vision-row, .msgx-vision-row:hover { background: var(--recognized); }
-.keyword-excerpt mark, .keyword-label { background: transparent; color: var(--keyword-ink); font-weight: 650; }
+.keyword-excerpt mark, .keyword-label, .msgx-detail-view mark { background: transparent; color: var(--keyword-ink); font-weight: 650; }
+.msgx-page-buttons { display: inline-flex; flex-wrap: wrap; gap: 5px; }
 .msgx-view-keywords .msgx-table { table-layout: fixed; min-width: 650px; }
 .msgx-view-keywords th:nth-child(1) { width: 8.6em; }
 .msgx-view-keywords th:nth-child(3) { width: 16%; }

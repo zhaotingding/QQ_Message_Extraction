@@ -82,6 +82,28 @@ def _hit_spans(pattern, text):
             break  # 只断言位置的规则没有可标绿的正文。
 
 
+def _marked_parts(text, spans, start, end):
+    parts = []
+    pos = start
+    for a, b in spans:
+        if a >= end:
+            break
+        if b <= pos:
+            continue
+        if pos < a:
+            parts.append((text[pos:a], False))
+        parts.append((text[max(a, pos):min(b, end)], True))
+        pos = min(b, end)
+    parts.append((text[pos:end] + ("…" if end < len(text) else ""), False))
+    return parts
+
+
+def detail_marks(rules, text):
+    """只在打开详情时分段完整原文。未命中的字段沿用界面上已有的纯文本。"""
+    spans = sorted(span for _, pattern in rules for span in _hit_spans(pattern, text))
+    return _marked_parts(text, spans, 0, len(text)) if spans else []
+
+
 def keyword_preview(rules, row):
     fields = [("", row.get("plain_text") or row.get("text") or "")]
     images = row.get("images") or []
@@ -111,18 +133,7 @@ def keyword_preview(rules, row):
     # 单行预览只在首个命中前留少量文字，窄列中也能看到 OCR 的命中位置。
     start = spans[0][0] - 8 if spans and spans[0][0] > 12 else 0
     end = min(len(text), start + 280)
-    parts = [(prefix + ("…" if start else ""), False)]
-    pos = start
-    for a, b in spans:
-        if a >= end:
-            break
-        if b <= pos:
-            continue
-        if pos < a:
-            parts.append((text[pos:a], False))
-        parts.append((text[max(a, pos):min(b, end)], True))
-        pos = min(b, end)
-    parts.append((text[pos:end] + ("…" if end < len(text) else ""), False))
+    parts = [(prefix + ("…" if start else ""), False), *_marked_parts(text, spans, start, end)]
     source_field = {"OCR · ": "ocr_text", "图片识别 · ": "vision_text"}.get(prefix)
     image_id = next((im.get("id") for im in images if im.get(source_field) == text), None) if source_field else None
     return {"keyword_excerpt": parts, "keyword_labels": labels, "keyword_image_id": image_id}
