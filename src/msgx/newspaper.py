@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import base64
 import html
+import logging
 import math
 import re
+import tempfile
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from io import BytesIO
@@ -631,17 +633,29 @@ p{margin:.6em 0 1em}a{color:var(--accent);text-underline-offset:.2em;overflow-wr
 .map .evidence-links{display:flex;gap:.8em;flex-wrap:wrap}.map .evidence-links a{font-size:.82em;font-weight:500;text-decoration:underline}
 .visual-block{min-width:0;scroll-margin-top:.75em}
 @media(min-width:880px){.map ul{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:1.8em}.map li:before{width:.65em;left:-.9em}}
-.stories{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 36px;align-items:start}
-.story{min-width:0;scroll-margin-top:1em;border-top:2px solid var(--ink);overflow-wrap:anywhere}
-.story:only-child,.story:has(.visual-block){grid-column:1/-1}
-.story{container-type:inline-size}.story>p{max-width:60em}
-.evidence-pair{display:grid;gap:0}.evidence-pair>*{min-width:0}
-@container(min-width:54rem){.evidence-pair{grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:1.5em;align-items:start}.evidence-pair :is(figure,.comparison){margin-top:.5em}}
+.stories>.story+.story{margin-top:1.4em}
+.story{display:flow-root;min-width:0;scroll-margin-top:1em;border-top:2px solid var(--ink);overflow-wrap:anywhere}
+/* 旧稿已将段落与紧随的图表包在一起。让正文沿原顺序流动，图表的高度不再锁住一整行。 */
+.evidence-pair{display:contents}
+@media screen and (min-width:60rem){
+ .story{columns:28rem 2;column-gap:2.2rem;column-rule:1px solid var(--rule)}
+ .story>h2,.story>:is(.comparison,.diagram),.story .visual-block:has(.comparison,.diagram){column-span:all}
+ .story h3{break-after:avoid-column}
+ .story>figure:has(img),.story .visual-block:has(img){break-inside:avoid-column}
+ .story p{orphans:2;widows:2;margin-top:0}
+ /* 孤立的说明段随通栏图表阅读，短短几行也不必在句中换栏。 */
+ .story>h2+p:last-child,.story>h2+p:has(+ :is(.comparison,.diagram)),
+ .story>:is(.comparison,.diagram)+p:last-child,
+ .story>h2+.evidence-pair:has(.comparison,.diagram)>p,
+ .story>.evidence-pair:has(.comparison,.diagram)+p:last-child{column-span:all}
+ .story>h2+.evidence-pair:has(.comparison,.diagram)>p{margin-bottom:.3em}
+}
 .bar-track{display:block;width:100%;min-width:3em;height:4px;background:var(--rule);margin:.25em 0}.bar-track i{display:block;height:100%;background:var(--accent)}
 .revision-new{color:var(--accent);font-weight:650;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:.22em}
 .updated-visual{border-inline-start:3px solid var(--accent);padding-inline-start:.7em}
 figure,.comparison{margin:1.1em 0 1.4em}figure img{display:block;width:auto;max-width:100%;max-height:540px;object-fit:contain;border:1px solid var(--rule)}
-.report-photo img{max-height:350px}.report-illustration{max-width:50em}
+.story :is(.comparison,.diagram){margin-block:.6em 1em}
+.report-photo img{max-height:350px;margin-inline:auto}.report-illustration{max-width:50em}
 .report-illustration img{display:block;width:100%;max-height:240px;object-fit:contain;background:#e5eee5}
 .illustration-labels{display:grid;grid-template-columns:repeat(var(--objects),minmax(0,1fr));text-align:center;background:var(--wash);gap:.25em;padding:.38em .25em;font-size:.9em}
 .report-illustration figcaption b{color:var(--accent)}
@@ -652,6 +666,7 @@ figcaption{margin:.35em 0}.diagram{border-block:1px solid var(--rule);padding:.5
 .diagram ol{counter-reset:step}.diagram ol li{counter-increment:step}.diagram ol li:before{content:counter(step) ". ";color:var(--accent);font-weight:bold}
 .comparison{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:.95em}caption{padding:0 0 .4em}
 td,th{text-align:left;vertical-align:top;padding:.48em .65em;border-bottom:1px solid var(--rule)}
+.comparison tr>:first-child{overflow-wrap:normal}
 th{background:var(--wash);color:var(--accent)}blockquote,.ref{border-left:3px solid var(--rule);padding-left:1em;color:var(--muted)}
 .daily-edition .lead{margin-bottom:.7em}
 .daily-edition .map{padding:.55em 1em;margin:.85em 0}
@@ -664,21 +679,15 @@ th{background:var(--wash);color:var(--accent)}blockquote,.ref{border-left:3px so
 .briefs-body{columns:2 24em;column-gap:2em}
 .briefs-body :is(p,li,figure,.comparison){break-inside:avoid}
 .briefs-body h3{break-after:avoid}
-@media screen and (min-width:1000px){
- .daily-front:has(>.map):not(:has(.visual-block)){display:grid;grid-template-columns:minmax(0,2.8fr) minmax(14em,1fr);gap:1.5em;align-items:start}
- .daily-front:not(:has(.visual-block))>.map{display:block;margin:0}
- .daily-front:not(:has(.visual-block))>.map h2{display:inline-block}
- .daily-front:not(:has(.visual-block))>.map ul{grid-template-columns:minmax(0,1fr);gap:.65em;margin:.6em 0 .25em .45em}
- .daily-front:not(:has(.visual-block))>.map ul:before{content:none}
-}
 .briefs-body p{margin:0 0 .7em}
 .news-brief{break-inside:avoid;margin:0 0 .65em}.news-brief summary{cursor:pointer;color:var(--accent);font-weight:650}
 .news-brief[open]>:not(summary){margin:.4em 0 .6em}
 @media(prefers-color-scheme:dark){:root{--paper:#19201d;--ink:#e5ebe4;--muted:#bac7bc;--rule:#485a4d;--accent:#98dab9;--wash:#25352d}}
-@media(max-width:720px){.stories{display:block}.story{margin-top:1.5em}main{padding:18px}body{font-size:16px}.mast{font-size:.9em}}
+@media(max-width:720px){main{padding:18px}body{font-size:16px}.mast{font-size:.9em}
+ .diagram :is(ol,ul){display:grid;grid-template-columns:minmax(0,1fr)}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 @media print{:root{color-scheme:light;--paper:white;--ink:black;--muted:#444;--rule:#aaa;--wash:#eee;--accent:#154b38}
-body{font-size:11pt}main{padding:0;max-width:none}.stories,.evidence-pair{display:block}.map{padding:8pt}.story{margin-top:14pt;container-type:normal}
+body{font-size:11pt}main{padding:0;max-width:none}.map{padding:8pt}.story{margin-top:14pt}
 figure,tr,h1,h2,h3{break-inside:avoid}h2,h3{break-after:avoid}.comparison{overflow:visible}}
 """
 
@@ -693,7 +702,40 @@ def reading_layout(document):
     previous, closed, end = tail.partition("</style>")
     if not closed or not previous.lstrip().startswith("*{box-sizing:border-box}html{scroll-behavior:smooth;"):
         return document
-    return begin + "<style>" + STYLE + closed + end + boundary + body
+    if previous.replace("\r\n", "\n") == STYLE:
+        return document
+    style = STYLE.replace("\n", "\r\n") if "\r\n" in previous else STYLE
+    return begin + "<style>" + style + closed + end + boundary + body
+
+
+def write_page(path, document):
+    """完整写好后再替换，浏览器与并发导出只会读到完整页面。"""
+    staging = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as tmp:
+            staging = Path(tmp.name)
+            tmp.write(document.encode("utf-8"))
+        staging.replace(path)
+    finally:
+        if staging is not None:
+            staging.unlink(missing_ok=True)
+
+
+def browser_reading_path(archive, preview_dir):
+    """当前版式直接打开原件；旧技术报用本机阅读副本，保留原归档与正文。"""
+    try:
+        original = archive.read_bytes().decode("utf-8")
+        current = reading_layout(original)
+        if current != original:
+            preview_dir.mkdir(parents=True, exist_ok=True)
+            target = preview_dir / archive.name
+            write_page(target, current)
+            return target
+    except UnicodeDecodeError:
+        pass  # 其他编码的历史 HTML 仍交给默认浏览器识别。
+    except OSError as exc:
+        logging.getLogger(__name__).warning("无法准备报告阅读副本，将打开原文件：%s", exc)
+    return archive
 
 
 def page(issue, label, date_label, meta):
@@ -715,7 +757,7 @@ def page(issue, label, date_label, meta):
             jumps.append(f'<a href="#{target}" title="{hint}" aria-label="{html.escape(block.visual)}：{hint}">{html.escape(block.visual)}</a>')
             fragments.append(f'<div id="{target}" class="visual-block">{block.html}</div>')
         shortcuts = '<span class="evidence-links">' + "".join(jumps) + '</span>' if jumps else ""
-        # 只配对相邻的解释和证据，保持手机单栏及朗读时的原始顺序。
+        # 相邻的说明与图表保留文档顺序，同一 HTML 可供双栏、窄屏与朗读使用。
         body = []
         i = 0
         while i < len(story.blocks):

@@ -8,7 +8,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from msgx import prefs, summary_review, tts
+from msgx import newspaper, prefs, summary_review, tts
 from msgx.config import abs_path
 from msgx.summarize import BEIJING, summary_chars
 from msgx.ui.common import open_path
@@ -228,7 +228,6 @@ def handle(ctx, action: str, payload: dict):
             store.save_topic_keywords(name.casefold(), name, terms, int(payload["revision"]))
         return {"name": name, "keywords": terms}
     if action == "reader.periodHtml":
-        from msgx import newspaper
         from msgx.summarize import md_to_html
         item = _report(ctx, int(payload["id"]))
         path = _report_file(ctx, item)
@@ -326,7 +325,7 @@ def handle(ctx, action: str, payload: dict):
     path = _report_file(ctx, item)
     if path is None:
         raise ValueError("摘要 HTML 文件不在配置的报告目录或已丢失")
-    open_path(path)
+    open_path(newspaper.browser_reading_path(path, ctx.prefs_file.parent / "report-previews" / str(report_id)))
     return True
 
 

@@ -18,10 +18,27 @@ module.exports = async function checkReaderAndUsage(evaluate, capture, frameValu
     }
     throw Error(kind+' 报告子帧未呈现目标内容')
   }
+  // 在真实阅读子帧中检查桌面宽度，验收后还原窗口内的实际栏宽。
+  const checkWideReport = async expression => {
+    const frame = "document.querySelector('iframe[title=\"周期报告图文版\"]')"
+    const previous = await evaluate(frame + ".style.width")
+    try {
+      await evaluate(frame + ".style.width='1240px'; true")
+      await waitFrame('period', "window.innerWidth >= 1200 && (" + expression + ")")
+    } finally {
+      await evaluate(frame + ".style.width=" + JSON.stringify(previous) + "; true")
+    }
+  }
   await go('reader')
   await wait(`!!document.querySelector('iframe[title="周期报告图文版"][src]')`, '默认图文阅读未加载')
   await waitFrame('period', "document.title==='桌面验收摘要' && document.querySelectorAll('table tr').length===3 && document.querySelectorAll('.bar-track').length===2 && !!document.querySelector('figure.diagram') && !window.msgx")
   await waitFrame('period', "document.querySelector('.report-illustration img')?.naturalWidth > 400 && document.querySelector('.report-illustration figcaption').textContent.includes('技术示意图') && document.querySelectorAll('section.story').length===2")
+  await checkWideReport(`(() => {
+    const story = document.querySelector('#story-1'), table = story.querySelector('.comparison');
+    const note = table.closest('.evidence-pair').querySelector('p').getBoundingClientRect();
+    const bounds = table.getBoundingClientRect();
+    return bounds.width >= story.clientWidth - 2 && bounds.top >= note.bottom - 1;
+  })()`)
   await waitFrame('period', "document.querySelector('#story-1').getBoundingClientRect().top < document.querySelector('nav.map').getBoundingClientRect().top && !document.querySelector('.meta')")
   await frameValue('period', "document.querySelector('a[href=\"#daily-briefs\"]').click(); true")
   await waitFrame('period', "location.hash==='#daily-briefs' && document.querySelector('#daily-briefs').textContent.includes('可保存本地表格')")
@@ -97,6 +114,13 @@ module.exports = async function checkReaderAndUsage(evaluate, capture, frameValu
   await clickLabel('图文阅读')
   await waitFrame('period', "document.title==='周报验收' && !!document.querySelector('h2') && !document.querySelector('script')")
   await waitFrame('period', "document.querySelector('.report-photo img')?.naturalWidth===128")
+  await checkWideReport(`(() => {
+    const story = document.querySelector('#story-1'), parent = story.closest('.stories');
+    const right = story.getBoundingClientRect().left + parent.clientWidth / 2;
+    const range = document.createRange();
+    range.selectNodeContents(story.querySelector('p:last-child'));
+    return story.clientWidth >= parent.clientWidth - 2 && [...range.getClientRects()].some(r => r.left >= right);
+  })()`)
   assert.deepEqual(await evaluate(`[...document.querySelectorAll('.reader-filters input:checked')].map(b => b.value)`), ['weekly', 'monthly'])
   const reportTab = label => evaluate(`[...document.querySelectorAll('.reader-tabs button')].find(b=>b.textContent===${JSON.stringify(label)}).click(); true`)
   await reportTab('主题报')

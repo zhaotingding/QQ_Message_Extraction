@@ -133,6 +133,27 @@ class PeriodPartsTests(unittest.TestCase):
         legacy=page.replace("font:17px/1.7","font:19px/1.7",1)
         self.assertEqual(newspaper.reading_layout(legacy),page)
 
+    def test_browser_opens_current_report_or_restylable_copy_with_identical_body(self):
+        source = '<article><h1>进展</h1><h2>结果</h2><p>旧正文和标点。</p></article>'
+        issue = newspaper.prepare(source, "日报", S.md_to_html, set(), lambda _: "")
+        current = newspaper.page(issue, "日报", "2026.12.01", "")
+        # Windows 保存过的 UTF-8 BOM 和 CRLF 应继续可用，当前版面不用再创建副本。
+        raw = ("\ufeff" + current.replace("\n", "\r\n")).encode("utf-8")
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / "日报.html"
+            cache = Path(folder) / "预览" / "17"
+            archive.write_bytes(raw)
+            self.assertEqual(newspaper.browser_reading_path(archive, cache), archive)
+            self.assertFalse(cache.exists())
+            old = raw.replace(b"font:17px/1.7", b"font:19px/1.7", 1)
+            archive.write_bytes(old)
+            preview = newspaper.browser_reading_path(archive, cache)
+            self.assertEqual(preview, cache / archive.name)
+            self.assertEqual(preview.read_bytes(), raw)
+            self.assertEqual(archive.read_bytes(), old)
+            archive.write_bytes(b"<!doctype html><title>Legacy</title><p>custom</p>")
+            self.assertEqual(newspaper.browser_reading_path(archive, cache), archive)
+
     def test_stock_template_saved_as_text_follows_default_but_personal_edits_survive(self):
         # 1.10.0 的设置页会把这一版默认模板作为完整字符串保存。
         previous = "\n".join((

@@ -6,7 +6,6 @@ from hashlib import sha256
 from html import escape
 from pathlib import Path
 import re
-import tempfile
 
 from . import newspaper
 from .time_rules import BEIJING
@@ -132,13 +131,5 @@ def export_topic(store, row, report_dir, media_root):
     ident = sha256(row["topic_key"].encode()).hexdigest()[:8]
     path = folder / f"主题报_{name}_{ident}_r{int(row['revision'])}.html"
     document = topic_html(store, row, media_root)
-    staging = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=folder, suffix=".tmp", mode="w", encoding="utf-8", delete=False) as tmp:
-            staging = Path(tmp.name)
-            tmp.write(document)
-        staging.replace(path)
-    finally:
-        if staging is not None:
-            staging.unlink(missing_ok=True)
+    newspaper.write_page(path, document)
     return path

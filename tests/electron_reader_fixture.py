@@ -17,7 +17,9 @@ def seed(root: Path) -> dict:
     db = root / "data" / "msgx.db"
     now = int(time.time())
     text = "# 桌面验收摘要\n## 主题 🧪\n保留 **原有批注** 和正文标点。\n**后续计划**：\n下一段需要能定位。RAG 检索增强生成。"
-    weekly_text = "# 周报验收\n## 概览\n本周内容。VectorNode 测得 18.75 ms。"
+    weekly_text = ("# 周报验收\n## 概览\n集成测试覆盖了三类设备，已经合入的改动进入验收。\n\n"
+                   "开发组补上了跨设备的回归用例，下一轮将核对记录与实测结果。"
+                   "\n## 设备实测\n本周内容。VectorNode 测得 18.75 ms。")
     store = Store(db)
     try:
         today = datetime.now(BEIJING).date()
