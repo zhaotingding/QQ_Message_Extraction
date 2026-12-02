@@ -241,7 +241,14 @@ def handle(ctx, action: str, payload: dict):
         info = _metadata(item)
         daily = item["kind"] == "daily"
         date_label = datetime.fromtimestamp(item["window_start"], BEIJING).strftime("%Y.%m.%d") if daily else info["date_label"]
-        issue = newspaper.prepare(item["content"], info["title"], md_to_html, set(), lambda _: "", daily=daily)
+        start, end = item["window_start"], item["window_end"]
+        media_root = abs_path(ctx.cfg, "media_dir")
+        with ctx.read_store() as store:
+            def local_image(ident):
+                return newspaper.image_data(store.report_image_path(ident, start, end), media_root)
+
+            issue = newspaper.prepare(item["content"], info["title"], md_to_html, set(), local_image,
+                                      period=item["kind"], photos=store.report_image_candidates(start, end))
         return newspaper.page(issue, info["kind_label"], date_label,
                               f"{info['window']} · {item['msg_count']} 条消息 · {info['chars']} 字")
     if action in ("reader.topicHtml", "reader.openTopicHtml"):

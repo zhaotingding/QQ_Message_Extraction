@@ -324,11 +324,23 @@ class MessageStore:
 
     def report_image_path(self, image_id: int, start: int, end: int) -> str:
         """按本期窗口和当前逐图选择读取配图位置，包括恢复后重新保存的报告。"""
+        scope, params = self._sender_condition("m.")
         row = self.conn.execute(
             "SELECT i.media_path FROM message_images i JOIN messages m ON m.id=i.message_row "
-            "WHERE i.id=? AND i.include_vision=1 AND m.include_vision=1 AND m.ts>=? AND m.ts<?",
-            (image_id, start, end)).fetchone()
+            "WHERE i.id=? AND i.include_vision=1 AND m.include_vision=1 AND m.ts>=? AND m.ts<? AND " + scope,
+            (image_id, start, end, *params)).fetchone()
         return row[0] if row else ""
+
+    def report_image_candidates(self, start, end):
+        """给已有下层报告补找配图，只读同一时间窗、发送范围内已逐图选入的说明。"""
+        scope, params = self._sender_condition("m.")
+        rows = self.conn.execute(
+            "SELECT i.id,substr(coalesce(i.vision_text,''),1,512)||' '||substr(coalesce(i.ocr_text,''),1,384) "
+            "FROM message_images i JOIN messages m ON m.id=i.message_row "
+            "WHERE m.ts>=? AND m.ts<? AND m.include_vision=1 AND i.include_vision=1 "
+            "AND i.media_path<>'' AND (i.vision_text<>'' OR i.ocr_text<>'') AND " + scope +
+            " ORDER BY m.ts DESC,i.id", (start, end, *params))
+        return {row[0]: row[1] for row in rows}
 
     def pending_images(self, limit: int = 200, *, account: str = "") -> list:
         sender_sql, sender_params = self._sender_condition("m.")

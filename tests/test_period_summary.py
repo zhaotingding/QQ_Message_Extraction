@@ -45,6 +45,74 @@ class FakeLLM:
 
 
 class PeriodPartsTests(unittest.TestCase):
+    def test_illustration_is_an_offline_picture_and_prioritizes_a_relevant_original(self):
+        import base64
+        from io import BytesIO
+        import re
+        from PIL import Image
+
+        article = """<article><h2>端侧部署</h2><p>VectorNode 在网页和手机提供不同入口，测试延迟为 18.75 ms。</p>
+        <figure data-illustration="compare"><figcaption>两种入口</figcaption><ul>
+        <li data-icon="browser"><strong>网页入口</strong>可直接访问</li><li data-icon="phone">手机入口</li>
+        </ul></figure></article>"""
+        def prepare(source, photos, load):
+            issue = newspaper.prepare(source, "日报", S.md_to_html, set(), load, period="daily", photos=photos)
+            return newspaper.page(issue, "日报", "", ""), issue.content
+
+        local, content = prepare(article, {}, lambda _: "")
+        data = re.search(r'<figure class="report-illustration"><img src="data:image/png;base64,([^"]+)', local)[1]
+        with Image.open(BytesIO(base64.b64decode(data))) as picture:
+            self.assertEqual(picture.format, "PNG")
+            self.assertGreater(picture.width, 500)
+            self.assertGreater(len(picture.getcolors() or []), 5)
+        self.assertIn('alt="网页入口、手机入口"', local)
+        self.assertIn("技术示意图", local)
+        self.assertIn("可直接访问", content)
+        self.assertNotIn("data:image", content)
+
+        captions = {5:"VectorNode 实测延迟 18.75 ms。", 6:"网页新闻与其他厂商。"}
+        picked, content = prepare(article, captions, lambda ident: "original-file" if ident == 5 else "")
+        self.assertIn('<figure class="report-photo"><img src="original-file"', picked)
+        self.assertNotIn('<figure class="report-illustration">', picked)
+        self.assertIn("【配图 #5】", content)
+        missing, _ = prepare(article, captions, lambda _: "")
+        self.assertIn('<figure class="report-illustration">', missing)
+        legacy, _ = prepare("# 设备\n\n## 入口\n\n网页和手机使用不同入口。", {}, lambda _: "")
+        self.assertIn('<figure class="report-illustration">', legacy)
+        sparse, _ = prepare("# 近况\n\n## 更新\n\n只有一则简短公告。", {}, lambda _: "")
+        self.assertNotIn('<figure class="report-illustration">', sparse)
+        self.assertEqual(newspaper.picture_matches(["Google Gemini 发布订阅消息。"], {3:"Google Gemini 项目代码。"}), [])
+
+    def test_main_story_gets_the_photo_before_briefs_and_deduplicates_file_contents(self):
+        article = """<article><h2>实测</h2><p>VectorNode 的延迟为 18.75 ms。</p>
+        <h2>设备</h2><p>另一组还在准备。</p><h2>今日简讯</h2>
+        <figure><img data-image="9"><figcaption>现场照片</figcaption></figure></article>"""
+        for kind, expected in [("daily", 1), ("weekly", 2), ("monthly", 2)]:
+            for duplicate in (False, True):
+                issue = newspaper.prepare(article, "测试", S.md_to_html, set(),
+                    lambda ident: "same" if duplicate else f"image-{ident}", period=kind,
+                    photos={2: "VectorNode 实测延迟为 18.75 ms。"})
+                page = newspaper.page(issue, newspaper.PERIOD_LAYOUTS[kind].label, "", "")
+                self.assertEqual(page.count('<figure class="report-photo">'), 1 if duplicate else expected)
+                self.assertIn("【配图 #2】", issue.stories[0].blocks[-1].text)
+        several = "<article>" + "".join(
+            f'<section><h2>进展{i}</h2><p>观察{i}。</p><figure><img data-image="{i}"></figure></section>'
+            for i in range(1, 7)
+        ) + "</article>"
+        for kind, maximum in [("daily", 1), ("weekly", 2), ("monthly", 3)]:
+            issue = newspaper.prepare(several, "合集", S.md_to_html, set(), lambda ident: f"image-{ident}", period=kind)
+            page = newspaper.page(issue, newspaper.PERIOD_LAYOUTS[kind].label, "", "")
+            self.assertEqual(page.count('<figure class="report-photo">'), maximum)
+
+    def test_frozen_chunk_notes_keep_the_previous_request_signature(self):
+        base = "已冻结的个人提示。"
+        layout = "\n交付一篇离线技术报的语义 HTML，只输出 <article> 内容。旧版编排规则。"
+        expected = base + "\n本步只写紧凑的主题笔记，保留资料中的数字、出处和配图编号，供最后合版。"
+        self.assertEqual(newspaper.notes_prompt(base + layout), expected)
+        self.assertEqual(newspaper.notes_prompt(base + layout + "\n日报把 2～4 条主线作为栏目。"),
+                         expected + "\n保留本批每项有独立新意的当日进展和简讯素材，把重复转述合并，保留对象、日期和关键结果。")
+        self.assertEqual(newspaper.notes_prompt(base), base)
+
     def test_evidence_shortcuts_and_bars_preserve_measurement_context(self):
         def document(rows, heading="实测延迟"):
             data = "".join(f"<tr><td>{name}</td><td>{value}</td></tr>" for name,value in rows)
@@ -83,8 +151,8 @@ class PeriodPartsTests(unittest.TestCase):
             return newspaper.prepare(article, "日报", S.md_to_html, set(), lambda _: "", daily=True)
         desks = "".join(f'<section><h2>栏目{i}</h2><p>变化{i}。</p></section>' for i in range(6))
         issue = daily("<article><h1>更新</h1>" + desks + '<section><h2>今日简讯</h2><p>独立快讯。</p></section></article>')
-        self.assertEqual([s.title for s in issue.stories], ["栏目0", "栏目1", "栏目2", "栏目3", "今日简讯"])
-        for detail in ("栏目4", "变化4。", "栏目5", "变化5。", "独立快讯。"):
+        self.assertEqual([s.title for s in issue.stories], ["栏目0", "栏目1", "今日简讯"])
+        for detail in ("栏目2", "变化2。", "栏目4", "变化4。", "栏目5", "变化5。", "独立快讯。"):
             self.assertIn(detail, "\n".join(b.text for b in issue.stories[-1].blocks))
         old = "# 原标题\n\n## 栏目\n\n【配图 #42】设备实拍"
         recovered = daily(old)
@@ -287,7 +355,44 @@ class PeriodSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.llm.calls), 3)
         self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM summaries").fetchone()[0], 3)
 
-    async def test_daily_four_desks_keep_multiple_updates_and_separate_briefs(self):
+    async def test_week_recovers_a_matching_selected_photo_from_a_legacy_daily_without_extra_calls(self):
+        from PIL import Image
+
+        day = date(2026, 8, 3)
+        media = Path(self.tmp.name) / "media"
+        media.mkdir()
+        self.sm.cfg["app"]["media_dir"] = str(media)
+        source = media / "bench.png"
+        Image.new("RGB", (60, 30), "teal").save(source)
+        caption = "VectorNode 延迟下降至 18.75 ms。"
+
+        def add_photo(name, date_, included):
+            stamp, _ = self.sm._day_bounds(date_)
+            row = self.store.insert_message(Msg(group_id="lab", msg_id=name, ts=stamp+8,
+                text="原始聊天只属于日报", msg_type="mixed", image_urls=["fixture:"+name]))
+            ident = self.store.conn.execute("SELECT id FROM message_images WHERE message_row=?", (row,)).fetchone()[0]
+            self.store.set_image_result(ident, media_path=str(source), vision_text=caption, ocr_text="内部图片文字")
+            self.store.set_image_include(ident, included)
+            return ident
+
+        included = add_photo("chosen", day, True)
+        excluded = add_photo("off", day, False)
+        out_of_window = add_photo("old", day - timedelta(days=1), True)
+        self.saved("daily", day, day + timedelta(days=1), "# 旧日报\n\n## 测量\n\n" + caption)
+        self.llm.replies = ["<article><h1>端侧周报</h1><h2>延迟验证</h2><p>" + caption + "</p></article>"]
+        report = await self.sm.run_period("weekly", day, day + timedelta(days=7))
+        self.assertEqual(len(self.llm.calls), 1)
+        prompt, body, _ = self.llm.calls[0]
+        self.assertIn("通常选 3～4 个", prompt)
+        self.assertIn(f"【配图 #{included}】", body)
+        for unwanted in (f"【配图 #{excluded}】", f"【配图 #{out_of_window}】", "原始聊天只属于日报", "内部图片文字"):
+            self.assertNotIn(unwanted, body)
+        page = Path(report["path"]).read_text(encoding="utf-8")
+        self.assertEqual(page.count('src="data:image/jpeg;base64,'), 1)
+        self.assertIn(f"【配图 #{included}】", report["content"])
+        self.assertNotIn(str(source), page)
+
+    async def test_daily_two_desks_keep_multiple_updates_and_separate_briefs(self):
         day = date(2026, 8, 3)
         self.add_message(day, "当天隔离材料")
         self.sm.scfg["target_chars"] = 3500
@@ -296,12 +401,12 @@ class PeriodSummaryTests(unittest.IsolatedAsyncioTestCase):
             + "".join(f'<p><strong>工具{desk}-{item}。</strong>独立进展{desk}-{item}。</p>' for item in range(3))
             + "</section>" for desk in range(4))
         briefs = '<section data-topic="今日简讯"><h2>今日简讯</h2><p>甲工具开放下载。</p><p>乙版本补上断点恢复。</p></section>'
-        # 简讯即使排在返回的开头，也不能挤掉第四条主线或成为头条。
+        # 简讯即使排在返回的开头，也不能占用主线名额。
         self.llm.replies = [f"<article><h1>当日更新</h1><p>今天的导语。</p>{briefs}{desks}</article>"]
         daily = await self.sm.run_period("daily", day, day + timedelta(days=1))
         html = Path(daily["path"]).read_text(encoding="utf-8")
-        self.assertIn("## 头条3", daily["content"])
-        self.assertLess(daily["content"].index("## 头条3"), daily["content"].index("## 今日简讯"))
+        self.assertIn("## 头条1", daily["content"])
+        self.assertLess(daily["content"].index("## 今日简讯"), daily["content"].index("头条3"))
         for desk in range(4):
             for item in range(3):
                 detail = f"独立进展{desk}-{item}。"
@@ -309,7 +414,8 @@ class PeriodSummaryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(daily["content"].count(detail), 1)
         self.assertIn("乙版本补上断点恢复。", html)
         self.assertLess(html.index('id="story-1"'), html.index('aria-label="主线导图"'))
-        self.assertLess(html.index('id="story-4"'), html.index('id="daily-briefs"'))
+        self.assertEqual(html.count('<section class="story"'), 2)
+        self.assertLess(html.index('id="story-2"'), html.index('id="daily-briefs"'))
         self.assertIn('href="#daily-briefs"', html)
         self.assertNotIn("上限 3500 字", html)
         system = self.llm.calls[0][0]
@@ -322,10 +428,18 @@ class PeriodSummaryTests(unittest.IsolatedAsyncioTestCase):
 
     def test_excess_desks_preserve_the_tail_and_unavailable_photos(self):
         items = "".join(f'<section><h2>方向{i}</h2><p>进展{i}</p></section>' for i in range(7))
-        issue = newspaper.prepare(f'<article><h1>本期变化</h1>{items}</article>', '日报', S.md_to_html, set(), lambda _: "")
-        self.assertEqual(len(issue.stories), 4)
-        self.assertIn("进展6", issue.content)
-        self.assertIn("技术简讯", issue.content)
+        for kind, label, cap, brief_title in [
+            ("daily", "日报", 2, "今日简讯"), ("weekly", "周报", 4, "本周简讯"), ("monthly", "月报", 5, "本月简讯"),
+        ]:
+            with self.subTest(kind=kind):
+                issue = newspaper.prepare(f'<article><h1>本期变化</h1>{items}</article>', label, S.md_to_html,
+                                          set(), lambda _: "", period=kind)
+                self.assertEqual([s.title for s in issue.stories], [f"方向{i}" for i in range(cap)]+[brief_title])
+                self.assertIn("进展6", issue.content)
+                page = newspaper.page(issue, label, "2026.12.02", "隔离样本")
+                self.assertEqual(page.count('<section class="story"'), cap)
+                self.assertIn(f'id="{kind}-briefs"', page)
+                self.assertIn("进展6", page)
         self.assertEqual(newspaper.image_data(Path(self.tmp.name) / "missing.png", self.tmp.name), "")
 
     async def test_unreadable_html_keeps_paid_original_without_another_request(self):
@@ -473,13 +587,13 @@ class PeriodSummaryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.llm.calls), 2)
             self.assertIsNone(self.store.summary_for_window("daily", *self.sm._day_bounds(day)))
             self.assertIn("本批每项有独立新意", self.llm.calls[0][0])
-            self.assertNotIn(newspaper.DAILY_NEWS_RULE, self.llm.calls[0][0])
+            self.assertNotIn(newspaper.period_news_rule("daily"), self.llm.calls[0][0])
             first_body = self.llm.calls[0][1]
             result = await self.sm.run_period("daily", day, day + timedelta(days=1))
         self.assertEqual(sum(call[1] == first_body for call in self.llm.calls), 1)
         self.assertEqual(self.llm.calls[-1][2]["source_ids"], ids)
         self.assertEqual(result["count"], 12)
-        self.assertIn(newspaper.DAILY_NEWS_RULE, self.llm.calls[-1][0])
+        self.assertIn(newspaper.period_news_rule("daily"), self.llm.calls[-1][0])
         self.assertTrue(list((self.sm.report_dir / ".summary-cache").glob("*.json")))
         for system, body, options in self.llm.calls:
             self.assertEqual(options["purpose"], "摘要总结")

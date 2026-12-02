@@ -17,7 +17,7 @@ def seed(root: Path) -> dict:
     db = root / "data" / "msgx.db"
     now = int(time.time())
     text = "# 桌面验收摘要\n## 主题 🧪\n保留 **原有批注** 和正文标点。\n**后续计划**：\n下一段需要能定位。RAG 检索增强生成。"
-    weekly_text = "# 周报验收\n## 概览\n本周内容。"
+    weekly_text = "# 周报验收\n## 概览\n本周内容。VectorNode 测得 18.75 ms。"
     store = Store(db)
     try:
         today = datetime.now(BEIJING).date()
@@ -33,10 +33,12 @@ def seed(root: Path) -> dict:
         archive = report_dir / "reader-fixture.html"
         source = """<article><h1>桌面验收摘要</h1><p>已有报告保留原来的图表。</p>
         <section data-topic="实测"><h2>主题 🧪</h2><p>保留原有批注和正文标点。</p><table data-bars="2"><caption>同设备延迟</caption>
-        <tr><th>方案</th><th>实测</th></tr><tr><td>甲</td><td>20 ms</td></tr><tr><td>乙</td><td>10 ms</td></tr></table></section>
+        <tr><th>方案</th><th>实测</th></tr><tr><td>甲</td><td>20 ms</td></tr><tr><td>乙</td><td>10 ms</td></tr></table>
+        <figure data-illustration="compare"><figcaption>两个实测入口</figcaption><ul>
+        <li data-icon="browser">网页入口</li><li data-icon="phone">手机入口</li></ul></figure></section>
         <section><h2>后续计划</h2><figure><figcaption>复现流程</figcaption><ol><li>复测</li><li>核对</li></ol></figure></section>
         <section data-topic="今日简讯"><h2>今日简讯</h2><p><strong>导出更新。</strong>可保存本地表格。</p></section></article>"""
-        issue = newspaper.prepare(source, "日报", md_to_html, set(), lambda _: "", daily=True)
+        issue = newspaper.prepare(source, "日报", md_to_html, set(), lambda _: "", period="daily")
         document = newspaper.page(issue, "日报", today.isoformat(), "隔离材料")
         archive.write_text(document.replace("</body>", "<script>document.title='旧文件脚本已执行'</script></body>"), encoding="utf8")
         report_id = store.add_summary("", midnight-86400, midnight, 1, text, "daily", str(archive))
@@ -48,6 +50,16 @@ def seed(root: Path) -> dict:
                                     "parts":[["旧信息。", False], ["追加召回结果。", True]],
                                     "visual":{"kind":"steps","caption":"检索流程","items":["召回","评估"]}}], topic_sources, True,
                            meta={"keywords":["RAG","检索增强"],"overview":"新的复验结果可读。","baseline":False})
+        # 这份历史周报只有数据库正文，阅读器应从同期已选本机图片恢复图文版。
+        from PIL import Image
+        media = root / "data" / "media" / "reader-benchmark.png"
+        media.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (128, 80), "teal").save(media)
+        image_row = store.insert_message(Msg(msg_id="reader-photo", group_id="90001", ts=now - 4*86400,
+            text="VectorNode 实验", msg_type="mixed", image_urls=["fixture:reader"]))
+        image_id = store.conn.execute("SELECT id FROM message_images WHERE message_row=?", (image_row,)).fetchone()[0]
+        store.set_image_result(image_id, media_path=str(media), vision_text="VectorNode 测得 18.75 ms。")
+        store.set_image_include(image_id, True)
         weekly_id = store.add_summary("", now - 86400 * 7, now - 86400, 1, weekly_text, "weekly")
         store.add_summary("", now - 86400 * 35, now - 86400 * 7, 1, "# 月报验收\n本月内容。", "monthly")
         msg_id = store.insert_message(Msg(msg_id="reader-test-no-qq", group_id="90001",
