@@ -457,7 +457,8 @@ class Summarizer:
 
         sources = newspaper.source_links(info["prepared"]["blocks"])
         try:
-            issue = newspaper.prepare(content, info["title"], md_to_html, sources, load_image)
+            issue = newspaper.prepare(content, info["title"], md_to_html, sources, load_image,
+                                      daily=info["kind"] == "daily")
         except ValueError as exc:
             # 已返回的原稿按纯文本留存，版面异常时可查看，不追加模型调用。
             draft = self.report_dir / "unfinished" / (hashlib.sha256(content.encode()).hexdigest() + ".txt")
@@ -494,7 +495,7 @@ class Summarizer:
         system += self._observation_rule()
         system += (f"\n\n本次只总结北京时间 {day.isoformat()} 的已入库消息。"
                    "保留具体事实、数字、分歧和排查结果，供多日归纳复用。")
-        system += newspaper.LAYOUT_RULE + newspaper.DENSITY_RULE
+        system += newspaper.LAYOUT_RULE + newspaper.DENSITY_RULE + newspaper.DAILY_NEWS_RULE
         input_tokens = _estimate_summary_input(system, "\n\n".join(part for part, _ in blocks))
         output_tokens, input_limit = period_token_limits(self.cfg, limit, input_tokens)
         self._progress(f"{day.isoformat()}：已读取 {count} 条有效消息，预估输入 {input_tokens} Token")
@@ -602,7 +603,9 @@ class Summarizer:
                 batches.append(batch)
             self._progress(f"预估输入 {tokens} Token 超过安全输入额度 {input_limit}，按上下文分成 {len(batches)} 组")
             next_blocks = []
-            part_system = system.replace(newspaper.DENSITY_RULE, "").replace(
+            part_system = system.replace(newspaper.DAILY_NEWS_RULE,
+                "\n保留本批每项有独立新意的当日进展和简讯素材，把重复转述合并，保留对象、日期和关键结果。"
+            ).replace(newspaper.DENSITY_RULE, "").replace(
                 newspaper.LAYOUT_RULE, "\n本步只写紧凑的主题笔记，保留资料中的数字、出处和配图编号，供最后合版。")
             for i, batch in enumerate(batches, 1):
                 self._progress(f"正在处理超出上下文的第 {i}/{len(batches)} 组；完成的组会保存在本地")

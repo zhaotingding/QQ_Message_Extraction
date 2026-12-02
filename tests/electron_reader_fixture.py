@@ -34,8 +34,9 @@ def seed(root: Path) -> dict:
         source = """<article><h1>桌面验收摘要</h1><p>已有报告保留原来的图表。</p>
         <section data-topic="实测"><h2>主题 🧪</h2><p>保留原有批注和正文标点。</p><table data-bars="2"><caption>同设备延迟</caption>
         <tr><th>方案</th><th>实测</th></tr><tr><td>甲</td><td>20 ms</td></tr><tr><td>乙</td><td>10 ms</td></tr></table></section>
-        <section><h2>后续计划</h2><figure><figcaption>复现流程</figcaption><ol><li>复测</li><li>核对</li></ol></figure></section></article>"""
-        issue = newspaper.prepare(source, "日报", md_to_html, set(), lambda _: "")
+        <section><h2>后续计划</h2><figure><figcaption>复现流程</figcaption><ol><li>复测</li><li>核对</li></ol></figure></section>
+        <section data-topic="今日简讯"><h2>今日简讯</h2><p><strong>导出更新。</strong>可保存本地表格。</p></section></article>"""
+        issue = newspaper.prepare(source, "日报", md_to_html, set(), lambda _: "", daily=True)
         document = newspaper.page(issue, "日报", today.isoformat(), "隔离材料")
         archive.write_text(document.replace("</body>", "<script>document.title='旧文件脚本已执行'</script></body>"), encoding="utf8")
         report_id = store.add_summary("", midnight-86400, midnight, 1, text, "daily", str(archive))

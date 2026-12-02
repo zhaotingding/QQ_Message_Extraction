@@ -78,6 +78,33 @@ class PeriodPartsTests(unittest.TestCase):
         edited = previous + "\n保留我指定的栏目。"
         self.assertEqual(S.digest_system(800, edited), edited.replace("{{目标字数}}", "800"))
 
+    def test_daily_overflow_briefs_and_known_image_markers_in_text_fallback(self):
+        def daily(article):
+            return newspaper.prepare(article, "日报", S.md_to_html, set(), lambda _: "", daily=True)
+        desks = "".join(f'<section><h2>栏目{i}</h2><p>变化{i}。</p></section>' for i in range(6))
+        issue = daily("<article><h1>更新</h1>" + desks + '<section><h2>今日简讯</h2><p>独立快讯。</p></section></article>')
+        self.assertEqual([s.title for s in issue.stories], ["栏目0", "栏目1", "栏目2", "栏目3", "今日简讯"])
+        for detail in ("栏目4", "变化4。", "栏目5", "变化5。", "独立快讯。"):
+            self.assertIn(detail, "\n".join(b.text for b in issue.stories[-1].blocks))
+        old = "# 原标题\n\n## 栏目\n\n【配图 #42】设备实拍"
+        recovered = daily(old)
+        self.assertEqual(recovered.content, old)
+        page = newspaper.page(recovered, "日报", "2026.11.19", "")
+        self.assertIn("设备实拍", page)
+        self.assertNotIn("【配图 #42】", page)
+        sparse = daily("<article><section><h2>独立进展</h2><p>一则更新。</p></section><section><h2>今日简讯</h2></section></article>")
+        self.assertEqual([s.title for s in sparse.stories], ["独立进展"])
+
+    def test_malformed_daily_heading_uses_supplied_topic_and_keeps_body(self):
+        def news(title):
+            return newspaper.prepare(f'<article><section data-topic="工具更新"><h2>{title}</h2>'
+                                     '<p>新增两种导出方式。</p></section></article>',
+                                     "日报", S.md_to_html, set(), lambda _: "", daily=True)
+        damaged = "一组工具更新 " + "mangled text " * 10 + "??"
+        self.assertEqual(news(damaged).content, "# 日报\n\n## 工具更新\n\n新增两种导出方式。")
+        long_but_valid = "这份长标题包含各种工具和平台的版本演进与兼容情况，" * 5 + "详见正文"
+        self.assertEqual(news(long_but_valid).stories[0].title, long_but_valid)
+
     def test_official_sol_limits_cap_overstated_local_profile(self):
         cfg = {"api": {"model": "gpt-6.2-sol", "base_url": "https://api.openai.com/v1",
                        "context_tokens": 1_050_000, "max_output_tokens": 1_020_000, "reasoning": "max"}}
@@ -205,8 +232,9 @@ class PeriodSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.conn.total_changes, changes)
         self.assertEqual(len(self.llm.calls), 1)
         page = Path(result["path"]).read_text(encoding="utf-8")
-        self.assertIn(f"{start} 00:00 — {end} 00:00", page)
-        self.assertIn("上限 2000 字", page)
+        self.assertIn(f"<time>{start:%Y.%m.%d}</time>", page)
+        self.assertEqual(result["start_date"], start.isoformat())
+        self.assertNotIn("上限 2000 字", page)
         self.assertEqual(result["chars"], summary_chars(result["content"]))
 
     async def test_model_html_publishes_visual_periods_and_keeps_readable_sources(self):
@@ -259,6 +287,39 @@ class PeriodSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.llm.calls), 3)
         self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM summaries").fetchone()[0], 3)
 
+    async def test_daily_four_desks_keep_multiple_updates_and_separate_briefs(self):
+        day = date(2026, 8, 3)
+        self.add_message(day, "当天隔离材料")
+        self.sm.scfg["target_chars"] = 3500
+        desks = "".join(
+            f'<section data-topic="方向{desk}"><h2>头条{desk}</h2>'
+            + "".join(f'<p><strong>工具{desk}-{item}。</strong>独立进展{desk}-{item}。</p>' for item in range(3))
+            + "</section>" for desk in range(4))
+        briefs = '<section data-topic="今日简讯"><h2>今日简讯</h2><p>甲工具开放下载。</p><p>乙版本补上断点恢复。</p></section>'
+        # 简讯即使排在返回的开头，也不能挤掉第四条主线或成为头条。
+        self.llm.replies = [f"<article><h1>当日更新</h1><p>今天的导语。</p>{briefs}{desks}</article>"]
+        daily = await self.sm.run_period("daily", day, day + timedelta(days=1))
+        html = Path(daily["path"]).read_text(encoding="utf-8")
+        self.assertIn("## 头条3", daily["content"])
+        self.assertLess(daily["content"].index("## 头条3"), daily["content"].index("## 今日简讯"))
+        for desk in range(4):
+            for item in range(3):
+                detail = f"独立进展{desk}-{item}。"
+                self.assertEqual(html.count(detail), 1)
+                self.assertEqual(daily["content"].count(detail), 1)
+        self.assertIn("乙版本补上断点恢复。", html)
+        self.assertLess(html.index('id="story-1"'), html.index('aria-label="主线导图"'))
+        self.assertLess(html.index('id="story-4"'), html.index('id="daily-briefs"'))
+        self.assertIn('href="#daily-briefs"', html)
+        self.assertNotIn("上限 3500 字", html)
+        system = self.llm.calls[0][0]
+        self.assertIn("今日简讯", system)
+        self.assertIn("全文篇幅上限为 3500 字", system)
+        week = await self.sm.run_period("weekly", day, day + timedelta(days=7))
+        self.assertEqual(week["count"], 1)
+        self.assertEqual(len(self.llm.calls), 2)
+        self.assertIn(daily["content"], self.llm.calls[1][1])
+
     def test_excess_desks_preserve_the_tail_and_unavailable_photos(self):
         items = "".join(f'<section><h2>方向{i}</h2><p>进展{i}</p></section>' for i in range(7))
         issue = newspaper.prepare(f'<article><h1>本期变化</h1>{items}</article>', '日报', S.md_to_html, set(), lambda _: "")
@@ -305,7 +366,8 @@ class PeriodSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page.count("<h1>"), 1)
         self.assertIn("<strong>主题</strong>", page)
         self.assertIn("完整结尾标记。", page)
-        self.assertIn(f"全文 {result['chars']} 字 / 上限 4500 字", page)
+        self.assertEqual(result["chars"], summary_chars(complete))
+        self.assertNotIn("上限 4500 字", page)
         self.assertTrue(Path(result["path"]).is_absolute())
         self.assertFalse(self.sm._digest_lock.locked())
 
@@ -410,11 +472,14 @@ class PeriodSummaryTests(unittest.IsolatedAsyncioTestCase):
                 await self.sm.run_period("daily", day, day + timedelta(days=1))
             self.assertEqual(len(self.llm.calls), 2)
             self.assertIsNone(self.store.summary_for_window("daily", *self.sm._day_bounds(day)))
+            self.assertIn("本批每项有独立新意", self.llm.calls[0][0])
+            self.assertNotIn(newspaper.DAILY_NEWS_RULE, self.llm.calls[0][0])
             first_body = self.llm.calls[0][1]
             result = await self.sm.run_period("daily", day, day + timedelta(days=1))
         self.assertEqual(sum(call[1] == first_body for call in self.llm.calls), 1)
         self.assertEqual(self.llm.calls[-1][2]["source_ids"], ids)
         self.assertEqual(result["count"], 12)
+        self.assertIn(newspaper.DAILY_NEWS_RULE, self.llm.calls[-1][0])
         self.assertTrue(list((self.sm.report_dir / ".summary-cache").glob("*.json")))
         for system, body, options in self.llm.calls:
             self.assertEqual(options["purpose"], "摘要总结")

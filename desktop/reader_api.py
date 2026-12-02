@@ -239,8 +239,10 @@ def handle(ctx, action: str, payload: dict):
                 pass
         # 历史 HTML 缺失时从保存的完整正文恢复阅读版；不写库、不调用模型。
         info = _metadata(item)
-        issue = newspaper.prepare(item["content"], info["title"], md_to_html, set(), lambda _: "")
-        return newspaper.page(issue, info["kind_label"], info["date_label"],
+        daily = item["kind"] == "daily"
+        date_label = datetime.fromtimestamp(item["window_start"], BEIJING).strftime("%Y.%m.%d") if daily else info["date_label"]
+        issue = newspaper.prepare(item["content"], info["title"], md_to_html, set(), lambda _: "", daily=daily)
+        return newspaper.page(issue, info["kind_label"], date_label,
                               f"{info['window']} · {item['msg_count']} 条消息 · {info['chars']} 字")
     if action in ("reader.topicHtml", "reader.openTopicHtml"):
         from msgx.topic_layout import export_topic, topic_html

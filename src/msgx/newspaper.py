@@ -33,6 +33,15 @@ DENSITY_RULE = """
 若表的一列有至少两个来自材料、同指标同单位的非负实测值，可在 table 上用 data-bars="2" 指定列号（从 1 开始）。
 保留输入条件和单位，版本号、日期、不同任务或量纲的数字只作文字。专题标签用简短名词，标题写结论，避免目录与正文反复说同一句。"""
 
+DAILY_NEWS_RULE = """
+日报把 2–4 条主线用作栏目，每个栏目可收录多项独立进展。按当天发生的新发布、新功能、实测结果和故障新进展排序，旧事件只补充今天出现的变化。
+一项进展用一个自足的 <p> 写明对象、变化和关键细节，可用 <strong> 标出短题。把同一件事的重复转述合并，同栏内不同工具、方法、结果各自保留，篇幅按新闻价值分配。
+从栏目之外选取仍值得知道的当日动态，放在末尾 <section data-topic="今日简讯"><h2>今日简讯</h2>，每条用一个独立的短段写清新意。有合适的简讯才设此栏。
+材料丰富时，以本次全文篇幅上限的八成至全幅为参考，优先将篇幅用于更多有实质变化的报道和细节。材料少时按实际进展收笔。
+头版先给读者当天的重要变化。图解说明工作流或关系，表格呈现有意义的对照，相关原图可以紧贴对应报道。省略素材数量分布、内部编号、原话索引、调用账单和重复的核验说明。"""
+
+BRIEFS_TITLE = "今日简讯"
+
 
 def source_links(blocks):
     """只把材料中实际出现的网页地址提供给版面，剥离 Markdown 链接的外层括号。"""
@@ -297,7 +306,23 @@ def _flow(elem, topic=""):
             yield topic, child
 
 
-def prepare(source, fallback_title, render_markdown, sources, load_image):
+def _daily_stories(stories):
+    """单独收拢简讯，多出的栏目保留标题与全部内容。"""
+    main, briefs = [], Story(BRIEFS_TITLE)
+    brief_names = {BRIEFS_TITLE, "技术简讯"}
+    for story in stories:
+        if story.title not in brief_names and story.topic not in brief_names and len(main) < 4:
+            main.append(story)
+            continue
+        if story.title not in brief_names:
+            briefs.blocks.append(_subhead(story.title))
+        briefs.blocks.extend(story.blocks)
+    if briefs.blocks:
+        main.append(briefs)
+    return main
+
+
+def prepare(source, fallback_title, render_markdown, sources, load_image, *, daily=False):
     issue = Edition(fallback_title)
     groups = {}
     blocks = issue.intro
@@ -322,7 +347,12 @@ def prepare(source, fallback_title, render_markdown, sources, load_image):
             if elem.tag == "h1" and elem.text().strip():
                 issue.title = elem.text().strip()
             elif elem.tag == "h2" and elem.text().strip():
-                blocks = section(topic, elem.text().strip())
+                title = elem.text().strip()
+                # 模型偶尔返回过百字、以破碎问号结尾的节题。沿用同稿短栏名，保留全部报道。
+                damaged = "\ufffd" in title or (len(title) > 96 and title.endswith(("??", "？？")))
+                if daily and damaged and 0 < len(topic) <= 40:
+                    title = topic
+                blocks = section(topic, title)
             else:
                 block = _body_block(elem, sources, load_image)
                 if block.text:
@@ -333,6 +363,8 @@ def prepare(source, fallback_title, render_markdown, sources, load_image):
         # 旧快照、自定义 Markdown 和普通文本继续原样入库，出版时同样提供主线导航。
         pending = []
         for line in [*source.splitlines(), ""]:
+            if daily:
+                line = IMAGE_REF.sub("", line, count=1)
             head = re.fullmatch(r"(?:##\s+(.+)|\*\*(.+?)\*\*[:：]?)", line.strip())
             if not line.strip() or head or line.startswith("# "):
                 if pending:
@@ -346,7 +378,9 @@ def prepare(source, fallback_title, render_markdown, sources, load_image):
             else:
                 pending.append(line)
 
-    if len(issue.stories) > 4:
+    if daily:
+        issue.stories = _daily_stories(issue.stories)
+    elif len(issue.stories) > 4:
         briefs = Story("技术简讯")
         for extra in issue.stories[3:]:
             briefs.blocks.extend([_subhead(extra.title), *extra.blocks])
@@ -403,6 +437,25 @@ figcaption{margin:.35em 0}.diagram{border-block:1px solid var(--rule);padding:.5
 .comparison{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:.95em}caption{padding:0 0 .4em}
 td,th{text-align:left;vertical-align:top;padding:.48em .65em;border-bottom:1px solid var(--rule)}
 th{background:var(--wash);color:var(--accent)}blockquote,.ref{border-left:3px solid var(--rule);padding-left:1em;color:var(--muted)}
+.daily-edition .lead{margin-bottom:.7em}
+.daily-edition .map{padding:.55em 1em;margin:.85em 0}
+.daily-edition .map ul{gap:.35em 1em}
+.daily-edition .map .briefs-jump{font-size:.88em;text-decoration:underline}
+.daily-edition .story p>strong:first-child,.daily-briefs strong{color:var(--accent)}
+.daily-edition .comparison td:has(.bar-track){min-width:5em}
+.daily-edition .bar-track{height:6px}
+.daily-briefs{border-top:2px solid var(--ink);margin-top:1.25em;scroll-margin-top:1em;overflow-wrap:anywhere}
+.briefs-body{columns:2 24em;column-gap:2em}
+.briefs-body :is(p,li,figure,.comparison){break-inside:avoid}
+.briefs-body h3{break-after:avoid}
+@media screen and (min-width:1000px){
+ .daily-front:has(>.map):not(:has(.visual-block)){display:grid;grid-template-columns:minmax(0,2.8fr) minmax(14em,1fr);gap:1.5em;align-items:start}
+ .daily-front:not(:has(.visual-block))>.map{display:block;margin:0}
+ .daily-front:not(:has(.visual-block))>.map h2{display:inline-block}
+ .daily-front:not(:has(.visual-block))>.map ul{grid-template-columns:minmax(0,1fr);gap:.65em;margin:.6em 0 .25em .45em}
+ .daily-front:not(:has(.visual-block))>.map ul:before{content:none}
+}
+.briefs-body p{margin:0 0 .7em}
 @media(prefers-color-scheme:dark){:root{--paper:#19201d;--ink:#e5ebe4;--muted:#bac7bc;--rule:#485a4d;--accent:#98dab9;--wash:#25352d}}
 @media(max-width:720px){.stories{display:block}.story{margin-top:1.5em}main{padding:18px}body{font-size:16px}.mast{font-size:.9em}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
@@ -426,7 +479,9 @@ def reading_layout(document):
 
 
 def page(issue, label, date_label, meta):
+    daily = label == "日报"
     links, stories = [], []
+    briefs = ""
     for index, story in enumerate(issue.stories, 1):
         title = html.escape(story.title)
         topic = f'<span class="topic">{html.escape(story.topic)}</span>' if story.topic and story.topic != story.title else ""
@@ -440,7 +495,6 @@ def page(issue, label, date_label, meta):
             jumps.append(f'<a href="#{target}" title="{hint}" aria-label="{html.escape(block.visual)}：{hint}">{html.escape(block.visual)}</a>')
             fragments.append(f'<div id="{target}" class="visual-block">{block.html}</div>')
         shortcuts = '<span class="evidence-links">' + "".join(jumps) + '</span>' if jumps else ""
-        links.append(f'<li><a href="#story-{index}">{topic}{title}</a>{shortcuts}</li>')
         # 只配对相邻的解释和证据，保持手机单栏及朗读时的原始顺序。
         body = []
         i = 0
@@ -452,16 +506,27 @@ def page(issue, label, date_label, meta):
             else:
                 body.append(fragment)
                 i += 1
-        heading = f'<strong class="revision-new">{title}</strong>' if story.title_new else f"<strong>{title}</strong>"
-        stories.append(f'<section class="story" id="story-{index}"><h2>{heading}</h2>{"".join(body)}</section>')
-    guide = ('<nav class="map" aria-label="主线导图"><h2>本期主线</h2><ul>' + "".join(links) + "</ul></nav>"
-             if len(links) > 1 else "")
+        if daily and story.title == BRIEFS_TITLE:
+            briefs = (f'<section class="daily-briefs" id="daily-briefs"><h2>{title}</h2>'
+                      f'<div class="briefs-body">{"".join(body)}</div></section>')
+        else:
+            nav_title = html.escape(story.topic or story.title) if daily else topic + title
+            links.append(f'<li><a href="#story-{index}">{nav_title}</a>{shortcuts}</li>')
+            heading = f'<strong class="revision-new">{title}</strong>' if story.title_new else f"<strong>{title}</strong>"
+            stories.append(f'<section class="story" id="story-{index}"><h2>{heading}</h2>{"".join(body)}</section>')
+    if briefs and links:
+        links.append(f'<li><a class="briefs-jump" href="#daily-briefs">{BRIEFS_TITLE}</a></li>')
+    guide = (f'<nav class="map" aria-label="主线导图"><h2>{"今日主线" if daily else "本期主线"}</h2><ul>'
+             + "".join(links) + "</ul></nav>" if len(links) > 1 else "")
+    # 日报先展示头条，再用短导航进入其它报道。周月和主题报沿用总览在前的顺序。
+    front = f'<div class="daily-front">{stories.pop(0)}{guide}</div>' if daily and stories else guide
+    metadata = "" if daily else f'<div class="meta">{html.escape(meta)}</div>'
     title = html.escape(issue.title)
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>{title}</title><style>{STYLE}</style></head><body><main>
+<title>{title}</title><style>{STYLE}</style></head><body><main{' class="daily-edition"' if daily else ''}>
 <header><div class="mast"><span>技术观察 · {html.escape(label)}</span><time>{html.escape(date_label)}</time></div>
-<h1>{title}</h1><div class="meta">{html.escape(meta)}</div></header>
-<div class="lead">{''.join(b.html for b in issue.intro)}</div>{guide}
-<div class="stories">{''.join(stories)}</div></main></body></html>"""
+<h1>{title}</h1>{metadata}</header>
+<div class="lead">{''.join(b.html for b in issue.intro)}</div>{front}
+<div class="stories">{''.join(stories)}</div>{briefs}</main></body></html>"""
