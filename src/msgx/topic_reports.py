@@ -17,6 +17,7 @@ from .summarize import estimate_tokens, period_token_limits
 from .time_rules import BEIJING
 from .newspaper import IMAGE_REF
 from .topic_layout import visual_additions, visual_data
+from .report_illustration import OBJECTS
 
 DEFAULT_TOPIC_PROMPT = """你在维护一份围绕选定技术主题的长期简报。读旧稿和本次提供的日报段落，把各群分散的线索串成清晰的进展。
 集中写发生了什么变化、采用什么办法、结果如何或争论在哪。相同进展并入原段，真正新的方向再开一节。
@@ -33,7 +34,10 @@ visual 选最能帮助读者判断的一种，图表放具体证据，正文解�
 至少两项同指标同单位的非负实测值可用整数 bar_column 指定绘条列（从 1 开始）。区分公布值和不同条件的实测值。
 步骤用 {"kind":"steps","caption":"过程","items":["第一步","第二步"]}，分类关系用 kind 为 branches 的相同格式。
 材料有【配图 #编号】时可用 {"kind":"image","caption":"图片说明","image_id":整数} 引用直接相关的材料配图。
-增量中省略 visual 即沿用原图表，显式 null 才移除。不得编造数字、图片编号或来源。"""
+每个分节的标题应独立回答“什么发生了变化”，正文第一句给出最关键的数字、条件或影响。分节会自动成为目录。
+每条主线独立选配图，优先引用该节的已选原图。没有合适原图且存在可画的技术关系时，给这个节增加 picture 字段。picture 可与对照表或步骤表同时出现，两者说明不同信息。
+picture 可用上述 image 格式；本地绘图格式为 {"kind":"illustration","mode":"process","caption":"这张图解释的具体变化","items":[{"icon":"plan","label":"实际阶段或条件"},{"icon":"test","label":"实际验证结果"}]}。有明确先后用 process，对照用 compare，节点 2～3 个，单个标签不超过 42 字，写出对象、动作或关键条件。各节按材料选不同的关系，不套用同一幅图。
+增量中省略 visual 或 picture 即沿用原值，显式 null 才移除。不得编造数字、图片编号或来源。可用图标为 """ + "、".join(OBJECTS)
 
 # 同一个术语的中英文和常见写法共享主题，未登记的技术词也可从日报中发现。
 ALIASES = {
@@ -187,12 +191,15 @@ def apply_changes(previous, raw, images=None):
         if index in touched or index in removed:
             raise ValueError("模型重复修改同一主题段落")
         entry = {"title": title.strip(), "body": body.strip()}
-        if "visual" in item:
-            visual = visual_data(item["visual"], images or {})
-            if visual:
-                entry["visual"] = visual
-        elif index is not None and previous[originals[index]].get("visual"):
-            entry["visual"] = previous[originals[index]]["visual"]
+        for field in ("visual", "picture"):
+            if field in item:
+                visual = visual_data(item[field], images or {})
+                if visual:
+                    if field == "picture" and visual["kind"] not in ("image", "illustration"):
+                        raise ValueError("配图字段只接受原图或技术示意图")
+                    entry[field] = visual
+            elif index in originals and previous[originals[index]].get(field):
+                entry[field] = previous[originals[index]][field]
         if index is None:
             index = max((s["id"] for s in result), default=0) + 1
             result.append({"id": index, **entry})
@@ -220,6 +227,7 @@ def marked_sections(previous, updated):
         parts = marked_text(before.get("body", ""), body)
         output.append({**section, "title_new": before.get("title") != section["title"], "parts": parts,
                        "visual_new": section.get("visual") != before.get("visual"),
+                       "picture_new": section.get("picture") != before.get("picture"),
                        "visual_marks": visual_additions(before.get("visual"), section.get("visual"))})
     return output
 
@@ -292,7 +300,7 @@ class TopicReports:
                 raise ValueError(llm.authentication_issue or "请先在设置中配置摘要 API")
             if not llm.budget_ok():
                 raise ValueError("今日模型预算已达上限")
-            draft = [] if rebuild else [{k: s[k] for k in ("id", "title", "body", "visual") if k in s} for s in sections]
+            draft = [] if rebuild else [{k: s[k] for k in ("id", "title", "body", "visual", "picture") if k in s} for s in sections]
             work = {"draft": draft,
                     "sources": sources, "remaining": pending, "keywords": terms, "rebuild": bool(rebuild),
                     "overview": "" if rebuild or not row else row.get("overview", "")}
@@ -345,9 +353,10 @@ class TopicReports:
                     images = {int(i): item["day"] for item in work["remaining"][:batch["take"]]
                               for i in IMAGE_REF.findall(item["text"])}
                     for section in work["draft"]:
-                        visual = section.get("visual") or {}
-                        if visual.get("kind") == "image":
-                            images.setdefault(visual["image_id"], visual["day"])
+                        for field in ("visual", "picture"):
+                            visual = section.get(field) or {}
+                            if visual.get("kind") == "image":
+                                images.setdefault(visual["image_id"], visual["day"])
                     draft = apply_changes(work["draft"], delta, images)
                     if not draft and (work.get("rebuild") or not self.store.topic_work(key)["revision"]) and batch["take"] == len(work["remaining"]):
                         raise ValueError("模型未提供主题正文，原稿保留")
@@ -369,7 +378,7 @@ class TopicReports:
             published = self.store.topic_work(key)
             previous = published["sections"]
             marked = marked_sections(previous, work["draft"])
-            changed = any(s["title_new"] or s["visual_new"] or any(hit for _, hit in s["parts"]) for s in marked)
+            changed = any(s["title_new"] or s["visual_new"] or s["picture_new"] or any(hit for _, hit in s["parts"]) for s in marked)
             # 删除旧段中的失效句子也是修订，即使没有可标绿的新文字。
             changed = changed or [s["body"] for s in previous] != [s["body"] for s in marked]
             changed = changed or published.get("overview", "") != work.get("overview", "") or bool(work.get("rebuild"))

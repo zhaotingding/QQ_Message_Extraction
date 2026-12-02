@@ -7,7 +7,7 @@ from html import escape
 from pathlib import Path
 import re
 
-from . import newspaper
+from . import newspaper, report_illustration
 from .time_rules import BEIJING
 
 
@@ -43,15 +43,43 @@ def visual_data(raw, images):
         if type(ident) is not int or ident not in images:
             raise ValueError("配图编号不在本次主题材料中")
         visual.update(image_id=ident, day=images[ident])
+    elif kind == "illustration":
+        items = raw.get("items")
+        if not isinstance(items, list) or not all(isinstance(item, dict) and
+                isinstance(item.get("icon"), str) and isinstance(item.get("label"), str) for item in items):
+            raise ValueError("主题插图需要对象图标和简短标签")
+        scene = report_illustration.from_items(raw.get("mode"),
+            [(item["icon"], item["label"]) for item in items], visual["caption"])
+        if not scene:
+            raise ValueError("主题插图须用已支持的对象组成两到三个对照项或步骤")
+        visual.update(mode=scene[0], items=[{"icon": icon, "label": label} for icon, label in scene[1]])
     else:
         raise ValueError("未知的主题图表类型")
     return visual
 
 
-def _marked(text, parts, baseline):
+def _runs(text, parts, baseline):
     if baseline or not parts or "".join(s for s, _ in parts) != text:
-        return escape(text)
-    return "".join(f'<span class="revision-new">{escape(s)}</span>' if added else escape(s) for s, added in parts)
+        return [(text, False)]
+    return parts
+
+
+def _marked(runs):
+    return "".join(f'<span class="revision-new">{escape(s)}</span>' if added else escape(s) for s, added in runs)
+
+
+def _paragraphs(section, baseline):
+    # 差异区间可以跨换行，在同一个标记区间内拆段，重点样式只落到首段。
+    paragraphs = [[]]
+    for text, added in _runs(section["body"], section.get("parts"), baseline):
+        for index, piece in enumerate(text.split("\n")):
+            if index and paragraphs[-1]:
+                paragraphs.append([])
+            if piece:
+                paragraphs[-1].append((piece, added))
+    for runs in paragraphs:
+        if runs:
+            yield newspaper.Block("".join(s for s, _ in runs), "<p>" + _marked(runs) + "</p>")
 
 
 def visual_additions(before, visual):
@@ -74,6 +102,9 @@ def visual_additions(before, visual):
 
 def _visual_block(visual, marks, store, media_root):
     kind, caption = visual["kind"], visual["caption"]
+    if kind == "illustration":
+        subjects = [(item["icon"], item["label"]) for item in visual["items"]]
+        return newspaper.illustration_block((visual["mode"], subjects, caption))
     if kind == "table":
         rows = [[("th", newspaper.Block(s, escape(s))) for s in visual["headers"]]]
         cells = {tuple(pos) for pos in marks.get("cells", [])}
@@ -88,8 +119,8 @@ def _visual_block(visual, marks, store, media_root):
         data = newspaper.image_data(path, media_root)
         if not data:
             return newspaper.Block(caption, f"<p>{escape(caption)}</p>")
-        return newspaper.Block(caption, f'<figure><img src="{data}" alt="{escape(caption)}"><figcaption>{escape(caption)}</figcaption></figure>',
-                               "配图", caption)
+        return newspaper.Block(caption, f'<figure class="report-photo"><img src="{data}" alt="{escape(caption)}"><figcaption>{escape(caption)}</figcaption></figure>',
+                               "配图", caption, image_id=visual["image_id"])
     tag = "ol" if kind == "steps" else "ul"
     changed = set(marks.get("items", []))
     items = "".join(f'<li class="revision-new">{escape(s)}</li>' if i in changed else f"<li>{escape(s)}</li>"
@@ -103,17 +134,34 @@ def topic_html(store, row, media_root):
     baseline = row.get("baseline", row["revision"] <= 1)
     overview = row.get("overview", "")
     if overview:
-        issue.intro.append(newspaper.Block(overview, "<p>"+_marked(overview, row.get("overview_parts"), baseline)+"</p>"))
+        issue.intro.append(newspaper.Block(overview, "<p>"+_marked(_runs(overview, row.get("overview_parts"), baseline))+"</p>"))
+    printed = set()
     for section in row["sections"]:
         story = newspaper.Story(section["title"], title_new=bool(section.get("title_new") and not baseline))
-        body = _marked(section["body"], section.get("parts"), baseline)
-        story.blocks.append(newspaper.Block(section["body"], "<p>"+body.replace("\n", "<br>")+"</p>"))
-        if section.get("visual"):
-            block = _visual_block(section["visual"], {} if baseline else section.get("visual_marks", {}), store, media_root)
-            if section.get("visual_new") and not baseline:
+        story.blocks.extend(_paragraphs(section, baseline))
+        fields = ("visual", "picture")
+        if (section.get("visual") or {}).get("kind") == "illustration" and (section.get("picture") or {}).get("kind") == "image":
+            fields = ("picture", "visual")
+        has_picture = False
+        for field in fields:
+            visual = section.get(field)
+            if not visual:
+                continue
+            marks = section.get("visual_marks", {}) if field == "visual" and not baseline else {}
+            block = _visual_block(visual, marks, store, media_root)
+            if block.visual in ("配图", "示意图"):
+                if has_picture:
+                    continue
+                key = ("image", block.image_id) if block.image_id else (block.scene[0], tuple(block.scene[1]))
+                if key in printed:
+                    continue
+                printed.add(key)
+                has_picture = True
+            if section.get(field + "_new") and not baseline:
                 block.html = '<div class="updated-visual" aria-label="本次更新的图表">'+block.html+'</div>'
             story.blocks.append(block)
         issue.stories.append(story)
+    newspaper.illustrate_stories(issue.stories, max(0, len(issue.stories) - len(printed)))
     terms = "、".join(row.get("keywords") or [row["name"]])
     empty_source = sha256(b"").hexdigest()
     days = sum(value != empty_source for value in row["sources"].values())

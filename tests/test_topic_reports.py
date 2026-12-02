@@ -16,7 +16,8 @@ from msgx import api_settings, config, onebot
 from msgx.llm import AmbiguousResponseError, LLM
 from msgx.store import Store
 from msgx.time_rules import BEIJING
-from msgx.topic_reports import TopicReports, apply_changes, candidates
+from msgx.topic_reports import DEFAULT_TOPIC_PROMPT, TOPIC_FORMAT, TopicReports, apply_changes, candidates
+from msgx.summarize import estimate_tokens
 from msgx.topic_layout import export_topic, topic_html
 
 
@@ -175,6 +176,42 @@ class TopicTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('<span class="revision-new">18 ms</span>',topic_html(self.store,record,None))
         self.assertNotIn('<span class="revision-new">10 ms</span>',topic_html(self.store,record,None))
 
+    async def test_topic_table_and_picture_are_persisted_and_revised_independently(self):
+        self.report(4, "RAG 的本地测试已完成。")
+        pic = {"kind":"illustration","mode":"process","caption":"读入再验证",
+               "items":[{"icon":"files","label":"加载文档"},{"icon":"test","label":"核对结果"}]}
+        bar = {"kind":"table","caption":"同设备延迟","headers":["方案","延迟"],
+               "rows":[["A","18 ms"],["B","12 ms"]],"bar_column":2}
+        self.llm.reply = json.dumps({"changes":[{"id":None,"title":"本地文档完成复验","body":"两种方案都已通过。",
+                                                "visual":bar,"picture":pic}]})
+        await self.update()
+        original = self.store.topic_work("rag")
+        page = topic_html(self.store, original, None)
+        self.assertIn('class="report-illustration"', page)
+        self.assertIn('class="bar-track"', page)
+        self.assertIn('href="#story-1"', page)
+        self.assertNotIn('<div class="updated-visual"', page)
+        self.report(3, "RAG 的验收方法改为逐项核对。")
+        pic["items"][1]["label"] = "逐项核对"
+        self.llm.reply = json.dumps({"changes":[{"id":1,"title":"本地文档完成复验","body":"两种方案都已通过。","picture":pic}]})
+        await self.update()
+        edited = self.store.topic_work("rag")
+        self.assertEqual(edited["revision"], 2)
+        section = edited["sections"][0]
+        self.assertEqual(section["visual"], original["sections"][0]["visual"])
+        self.assertFalse(section["visual_new"])
+        self.assertTrue(section["picture_new"])
+        self.assertFalse(any(added for _,added in section["parts"]))
+        self.assertIn('<div class="updated-visual"', topic_html(self.store, edited, None))
+        self.assertIn("picture", self.llm.calls[-1][1]["previous_sections"][0])
+        kept = apply_changes(edited["sections"], {"changes":[{"id":1, "title":"复验结束","body":"补记结果。"}]})
+        self.assertEqual(kept[0]["picture"], pic)
+        deltas = {"changes":[{"id":1,"title":"复验结束","body":"补记结果。","picture":None}]}
+        self.assertNotIn("picture", apply_changes(kept,deltas)[0])
+        with self.assertRaises(ValueError):
+            apply_changes(kept, {"changes":[{"id":1,"title":"复验结束","body":"补记结果。",
+                                             "picture":{"kind":"image","caption":"跨期图片","image_id":999}}]})
+
     async def test_authenticated_route_and_multiple_batches(self):
         for i in range(1, 5):
             self.report(i, "RAG 资料 " + "测"*450)
@@ -188,7 +225,9 @@ class TopicTests(unittest.IsolatedAsyncioTestCase):
         payload = {"name": "自选技术线索", "keywords": ["RAG","召回"], "confirmed": True}
         self.assertEqual((await client.post("/topics/update",json=payload)).status, 403)
         headers = {"Authorization":"Bearer isolated"}
-        with patch("msgx.topic_reports.period_token_limits", return_value=(2000, 1950)):
+        # 预算留给当期格式和一份日报，同时确保 4 份材料不能一次送完。
+        capacity = estimate_tokens(DEFAULT_TOPIC_PROMPT + "\n\n" + TOPIC_FORMAT) + 1050
+        with patch("msgx.topic_reports.period_token_limits", return_value=(2000, capacity)):
             result = await client.post("/topics/update",json=payload,headers=headers)
             self.assertEqual(result.status, 200)
             task = self.topics.tasks.get("自选技术线索")

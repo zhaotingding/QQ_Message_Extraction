@@ -10,6 +10,7 @@ import tempfile
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from io import BytesIO
+from itertools import chain
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,12 +21,12 @@ from . import report_illustration
 _LAYOUT_START = "\n交付一篇离线技术报的语义 HTML，只输出 <article> 内容。"
 LAYOUT_RULE = _LAYOUT_START + f"""先按共同的技术问题归并材料，再决定版面。
 用 <h1> 写能概括本期变化的总标题，用紧接的一段 <p> 写头条导语。
-每条主线用 <section data-topic="简短的共同主题"><h2>具体进展</h2><p>…</p></section>。
+每条主线用 <section data-topic="简短栏名"><h2>对象和具体变化</h2><p><strong>一条最值得带走的事实（写明关键条件）</strong>，再展开细节。</p></section>。目录沿用标题，读者只看标题就应知道进展；首段补上决定性的数字、用法或限制。
 涉及同一能力、工作流或约束的不同产品、版本和群反馈放进同一节。在节内用对照或小段写清差异。同一主题沿用同一个 data-topic。
 先交代最有用的变化，再写它解决什么、怎么用或有哪些实测结果。周报和月报写变化过程，合并下层报告里重复出现的事件。
 从材料选择能帮助理解的图表：有可比对象时用带 caption、th、td 的 table；有步骤或分支时用 figure、figcaption 和 ol 或 ul 的 li。
 有直接相关且适合公开阅读的配图时，原样引用材料里的【配图 #编号】，写成 <figure><img data-image="编号"><figcaption>这张图说明什么</figcaption></figure>。
-没有合适原图时，可为主线提供一幅本地技术示意图：<figure data-illustration="compare"><figcaption>具体对照</figcaption><ul><li data-icon="browser">网页入口</li><li data-icon="phone">手机入口</li></ul></figure>。并置用 compare，有明确流程用 process。选 2～3 个材料中的实际对象，短标签只写对象和关键条件；支持 {"、".join(report_illustration.OBJECTS)}。与报道无关就省略。
+每条主线单独选图。有合适原图就引用；其余主线若有可画的流程、入口差异或技术分工，各给一幅不同的本地技术示意图。使用 <figure data-illustration="compare"><figcaption>读者从这组对象能看出什么</figcaption><ul><li data-icon="browser">网页入口及实际变化</li><li data-icon="phone">手机入口及实际变化</li></ul></figure>。并置用 compare，有明确流程用 process。选 2～3 个材料中的实际对象，标签写具体产品、动作或条件；支持 {"、".join(report_illustration.OBJECTS)}。已经有表格时，示意图应补充不同信息。没有值得画的关系时留给正文。
 图片编号、数值、单位和引用地址都取自材料。不用网络图片、脚本或样式。材料里的原始出处可用超链接。导图由各主线自动生成。
 正文、导语、图注和单元格都计入篇幅；优先保留有价值的细节，同一事实写一次。"""
 
@@ -48,9 +49,9 @@ class PeriodLayout:
 
 
 PERIOD_LAYOUTS = {
-    "daily": PeriodLayout("日报", 1, 2, "今日简讯", 1, "按当天新增价值排序，头条写具体变化、必要条件和一项有用的观察"),
-    "weekly": PeriodLayout("周报", 3, 4, "本周简讯", 2, "把一周持续推进的同一件事串起来，点出起点、本周转折与当前结果"),
-    "monthly": PeriodLayout("月报", 4, 5, "本月简讯", 3, "选择跨周仍有影响的变化，写清月初到月末的演进、结果及仍待解决的问题"),
+    "daily": PeriodLayout("日报", 1, 2, "今日简讯", 2, "按当天新增价值排序，头条写具体变化、必要条件和一项有用的观察"),
+    "weekly": PeriodLayout("周报", 3, 4, "本周简讯", 5, "把一周持续推进的同一件事串起来，点出起点、本周转折与当前结果"),
+    "monthly": PeriodLayout("月报", 4, 5, "本月简讯", 6, "选择跨周仍有影响的变化，写清月初到月末的演进、结果及仍待解决的问题"),
 }
 _BRIEF_TITLES = {rule.briefs for rule in PERIOD_LAYOUTS.values()} | {"技术简讯", "简讯"}
 
@@ -194,6 +195,7 @@ class Block:
     caption: str = ""
     image_id: int = 0
     scene: tuple | None = None
+    measurements: tuple | None = None
 
 
 @dataclass
@@ -296,8 +298,20 @@ def comparison_block(caption, rows, bar_column=""):
         lines.append(" ｜ ".join(part.text.strip() for _, part in row))
         markup.append("<tr>" + "".join(cells) + "</tr>")
     head = f"<caption>{html.escape(caption)}</caption>" if caption else ""
+    measurements = []
+    metric = ""
+    if caption and 2 <= len(ratios) <= 6 and rows[0][col][0] == "th":
+        metric = rows[0][col][1].text.strip()
+        for (i, j), ratio in ratios.items():
+            # 小型实测图把对象和条件一同列在条上。说明列太长时沿用完整表格。
+            label = " · ".join(cell.text.strip() for k, (_, cell) in enumerate(rows[i]) if k != j and cell.text.strip())
+            if not j or not label or sum(1 if ch.isascii() else 2 for ch in label) > 56:
+                measurements = []
+                break
+            measurements.append((label, rows[i][j][1].text, ratio))
     return Block("\n".join(filter(None, [caption, *lines])),
-                 f'<div class="comparison"><table>{head}{"".join(markup)}</table></div>', "对照表", caption)
+                 f'<div class="comparison"><table>{head}{"".join(markup)}</table></div>', "对照表", caption,
+                 measurements=(metric, measurements) if metric and measurements else None)
 
 
 def _body_block(elem, sources):
@@ -396,22 +410,77 @@ def picture_caption(text, description):
     return "当期材料图 · " + " / ".join(labels)
 
 
-def _scene_block(scene, original=None):
+def illustration_block(scene, original=None):
     mode, subjects, caption = scene
     image = report_illustration.png(mode, subjects)
-    labels = "".join(f"<span>{html.escape(label)}</span>" for _, label in subjects)
-    alt = html.escape("、".join(label for _, label in subjects), quote=True)
+    short = [report_illustration.short_label(label) for _, label in subjects]
+    labels = "".join(f"<span>{html.escape(label)}</span>" for label in short)
+    alt = html.escape("、".join(short), quote=True)
+    details = ""
+    full = [label for _, label in subjects]
+    if original:
+        # 显式 HTML 图可在 strong 短标签后继续写条件，直接保留原来已清洗的列表和链接。
+        full = [re.sub(r"^(?:\d+\.|•)\s*", "", line) for line in original.text.splitlines()[1:]]
+    if full != short:
+        listing = re.search(r"<(ol|ul)>.*?</\1>", original.html, re.S) if original else None
+        items = listing[0] if listing else "<ul>" + "".join(f"<li>{html.escape(s)}</li>" for s in full) + "</ul>"
+        details = '<details class="illustration-notes"><summary>展开图解说明</summary>' + items + "</details>"
     markup = (f'<figure class="report-illustration"><img src="{image}" alt="{alt}">'
               f'<div class="illustration-labels" style="--objects:{len(subjects)}">{labels}</div>'
-              f'<figcaption><b>技术示意图</b>　{html.escape(caption)}</figcaption></figure>')
+              f'<figcaption><b>技术示意图</b>　{html.escape(caption)}</figcaption>{details}</figure>')
     # 本地从正文取材画图时，数据库正文沿用原句，避免周报与主题报再读一遍相同的文字。
-    return Block(original.text if original else "", markup, "示意图", caption)
+    return Block(original.text if original else "", markup, "示意图", caption, scene=scene)
+
+
+def illustrate_stories(stories, remaining):
+    """按主线补图。先用作者的图意，再从本节已有的关系句取材，避免重复同一张图。"""
+    seen = {(b.scene[0], tuple(b.scene[1])) for story in stories for b in story.blocks
+            if b.visual == "示意图" and b.scene}
+    for story in stories:
+        if remaining <= 0:
+            break
+        if any(block.visual in ("配图", "示意图", "数据图") for block in story.blocks):
+            continue
+        specified = [(i, b.scene) for i, b in enumerate(story.blocks) if b.scene]
+        measured = next((b for b in story.blocks if b.measurements), None)
+        if measured and not specified:
+            metric, series = measured.measurements
+            image = report_illustration.measurements(series)
+            alt = "；".join(f"{label}：{value}" for label, value, _ in series)
+            caption = measured.caption
+            if metric.removeprefix("约").strip().casefold() not in caption.casefold():
+                caption += " · " + metric
+            opened = " open" if "revision-new" in measured.html or "updated-visual" in measured.html else ""
+            measured.html = (f'<figure class="measurement-chart"><figcaption>{html.escape(caption)}</figcaption>'
+                             f'<img src="{image}" alt="{html.escape(alt, quote=True)}">'
+                             f'<details{opened}><summary>测量条件与原始数据</summary>{measured.html}</details></figure>')
+            measured.visual = "数据图"
+            remaining -= 1
+            continue
+        inferred = ((i, report_illustration.from_text(b.text)) for i, b in enumerate(story.blocks)
+                    if b.html.startswith("<p>") and not b.image_id)
+        for index, scene in chain(specified, inferred):
+            if not scene:
+                continue
+            mode, subjects, _ = scene
+            signature = (mode, tuple(subjects))
+            if signature in seen:
+                continue
+            seen.add(signature)
+            block = story.blocks[index]
+            if block.scene:
+                story.blocks[index] = illustration_block(scene, block)
+            else:
+                story.blocks.insert(index + 1, illustration_block(scene))
+            remaining -= 1
+            break
+    return remaining
 
 
 def _place_pictures(stories, intro, minor, limit, load_image, candidates, *, draw_scene=True):
-    """先安排可用原图；本期没有合适原图时，才为有明确技术对象的主线画一幅示意图。"""
+    """先让不同主线各有合适的原图或示意图，剩余额度再用于补充原图。"""
     lead = Story("", blocks=intro)
-    rows = [(story, index, block) for story in (stories or [lead]) for index, block in enumerate(story.blocks)]
+    primary = stories or [lead]
     used, unavailable, embedded = set(), set(), set()
 
     def photo(ident, caption):
@@ -431,7 +500,7 @@ def _place_pictures(stories, intro, minor, limit, load_image, candidates, *, dra
 
     # 模型在本期材料里点名的图片优先。所有图片都经调用方复核日期、逐图勾选和本机路径。
     pictured = set()
-    def place_explicit(entries):
+    def place_explicit(entries, *, first_only=False):
         for story in entries:
             for index, block in enumerate(story.blocks):
                 if not block.image_id:
@@ -440,9 +509,11 @@ def _place_pictures(stories, intro, minor, limit, load_image, candidates, *, dra
                 if image:
                     story.blocks[index] = image
                     pictured.add(id(story))
-    place_explicit([*stories, lead])
+                    if first_only:
+                        break
+    place_explicit(primary, first_only=True)
     if candidates and len(used) < limit:
-        paragraphs = [(s, b) for s, _, b in rows if b.html.startswith("<p>") and b.text and not b.image_id]
+        paragraphs = [(s, b) for s in primary for b in s.blocks if b.html.startswith("<p>") and b.text and not b.image_id]
         for _, position, ident in picture_matches([b.text for _, b in paragraphs], candidates):
             story, block = paragraphs[position]
             if id(story) in pictured:
@@ -453,19 +524,9 @@ def _place_pictures(stories, intro, minor, limit, load_image, candidates, *, dra
                 pictured.add(id(story))
             if len(used) == limit:
                 break
-    place_explicit(minor)
-    if used or not draw_scene:
-        return
-    for story, index, block in rows:
-        if block.scene:
-            story.blocks[index] = _scene_block(block.scene, block)
-            return
-    for story, index, block in rows:
-        if block.html.startswith("<p>"):
-            scene = report_illustration.from_text(block.text)
-            if scene:
-                story.blocks.insert(index + 1, _scene_block(scene))
-                return
+    if draw_scene:
+        limit = len(used) + illustrate_stories(primary, limit - len(used))
+    place_explicit([*stories, lead, *minor])
 
 
 def _brief_block(title, blocks):
@@ -649,6 +710,8 @@ p{margin:.6em 0 1em}a{color:var(--accent);text-underline-offset:.2em;overflow-wr
  .story>h2+.evidence-pair:has(.comparison,.diagram)>p,
  .story>.evidence-pair:has(.comparison,.diagram)+p:last-child{column-span:all}
  .story>h2+.evidence-pair:has(.comparison,.diagram)>p{margin-bottom:.3em}
+ .story .visual-block:has(.measurement-chart details:not([open])),
+ .story>h2+.evidence-pair:has(.measurement-chart details:not([open]))>p{column-span:none}
 }
 .bar-track{display:block;width:100%;min-width:3em;height:4px;background:var(--rule);margin:.25em 0}.bar-track i{display:block;height:100%;background:var(--accent)}
 .revision-new{color:var(--accent);font-weight:650;text-decoration:underline;text-decoration-style:dotted;text-underline-offset:.22em}
@@ -659,6 +722,11 @@ figure,.comparison{margin:1.1em 0 1.4em}figure img{display:block;width:auto;max-
 .report-illustration img{display:block;width:100%;max-height:240px;object-fit:contain;background:#e5eee5}
 .illustration-labels{display:grid;grid-template-columns:repeat(var(--objects),minmax(0,1fr));text-align:center;background:var(--wash);gap:.25em;padding:.38em .25em;font-size:.9em}
 .report-illustration figcaption b{color:var(--accent)}
+.illustration-notes{font-size:.92em}.illustration-notes summary{cursor:pointer;color:var(--accent)}
+.illustration-notes :is(ol,ul){margin:.35em 0 .6em;padding-inline-start:1.45em}
+.measurement-chart img{width:100%;max-width:44rem;height:auto;margin:.45em 0}
+.measurement-chart figcaption{font-weight:700;color:var(--accent)}
+.measurement-chart summary{cursor:pointer;color:var(--muted);font-size:.9em}
 figcaption{margin:.35em 0}.diagram{border-block:1px solid var(--rule);padding:.5em 0}
 .diagram figcaption,caption{font-weight:700;color:var(--accent);text-align:left}
 .diagram :is(ol,ul){display:flex;flex-wrap:wrap;gap:.65em;list-style:none;padding:0;margin:.55em 0}
@@ -682,6 +750,26 @@ th{background:var(--wash);color:var(--accent)}blockquote,.ref{border-left:3px so
 .briefs-body p{margin:0 0 .7em}
 .news-brief{break-inside:avoid;margin:0 0 .65em}.news-brief summary{cursor:pointer;color:var(--accent);font-weight:650}
 .news-brief[open]>:not(summary){margin:.4em 0 .6em}
+.map.edition-contents{display:block;margin:1em 0 1.35em;padding:.8em 1.1em;border-block:1px solid var(--rule);background:var(--wash)}
+.edition-contents h2{display:inline-block;font-family:inherit;font-size:1.1em;line-height:1.4;font-weight:700;color:var(--ink);background:none;margin:0 0 .55em;padding:0}
+.edition-contents summary{cursor:pointer;color:var(--accent)}
+.edition-contents summary small{margin-inline-start:.75em;color:var(--muted);font-size:.76em;font-weight:500}
+.edition-contents details:not([open]) h2{margin:0}
+.edition-contents ol{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:.65em 1.7em}
+.edition-contents li{flex:1 1 min(100%,24rem);min-width:0;border-top:1px solid var(--rule);padding-top:.4em}
+@media(min-width:75rem){.edition-contents ol:has(>li:nth-child(4):last-child)>li{flex-basis:calc(50% - 1.7em)}}
+.edition-contents li:before{content:none}
+.edition-contents .contents-story{display:flex;align-items:baseline;gap:.65em;line-height:1.42}
+.section-no{display:inline-block;white-space:nowrap;color:var(--accent);font:650 .82em/1.2 "Segoe UI",sans-serif;font-variant-numeric:tabular-nums}
+.contents-story>.section-no{flex:none;min-width:1.45em}.contents-story>span:last-child{min-width:0;flex:1}
+.story>h2 .section-no{margin-inline-end:.65em;vertical-align:.12em;font-size:.63em}
+.contents-story .topic{margin:0 0 .1em;font-size:.8em;font-weight:500}
+.edition-contents .evidence-links{margin:.25em 0 0 1.85em;padding-inline-start:.55em;border-inline-start:2px solid var(--rule);gap:.1em .8em}
+.edition-contents .evidence-links a{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted);font-size:.82em}
+.edition-contents .briefs-jump{display:inline-block;margin-top:.55em;font-size:.88em}
+.story .story-lead{border-inline-start:3px solid var(--accent);padding-inline-start:.7em}
+.story-lead:not(:has(strong))::first-line{font-weight:650}.story-lead strong{color:var(--accent)}
+.topic-edition .story-lead{border-color:var(--rule)}.topic-edition .story-lead strong{color:var(--ink)}
 @media(prefers-color-scheme:dark){:root{--paper:#19201d;--ink:#e5ebe4;--muted:#bac7bc;--rule:#485a4d;--accent:#98dab9;--wash:#25352d}}
 @media(max-width:720px){main{padding:18px}body{font-size:16px}.mast{font-size:.9em}
  .diagram :is(ol,ul){display:grid;grid-template-columns:minmax(0,1fr)}}
@@ -738,6 +826,16 @@ def browser_reading_path(archive, preview_dir):
     return archive
 
 
+def _lead_fact(text):
+    """只取一个能完整读出的事实句或分句，数字、小数和型号不在中间截断。"""
+    text = text.strip()
+    sentence = re.match(r"[^。！？\n]+(?:[。！？]|$)", text)
+    if sentence and 10 <= len(sentence[0]) <= 80:
+        return sentence[0]
+    clause = re.match(r"[^，；。！？\n]{12,64}[，；]", text)
+    return clause[0][:-1] if clause else ""
+
+
 def page(issue, label, date_label, meta):
     period = next((kind for kind, rule in PERIOD_LAYOUTS.items() if rule.label == label), None)
     rule = PERIOD_LAYOUTS.get(period)
@@ -748,13 +846,23 @@ def page(issue, label, date_label, meta):
         title = html.escape(story.title)
         topic = f'<span class="topic">{html.escape(story.topic)}</span>' if story.topic and story.topic != story.title else ""
         fragments, jumps = [], []
+        lead_index = next((i for i, b in enumerate(story.blocks, 1) if b.html.startswith("<p>") and b.text), None)
+        fact = _lead_fact(story.blocks[lead_index-1].text) if lead_index else ""
         for number, block in enumerate(story.blocks, 1):
             if not block.visual:
-                fragments.append(block.html)
+                markup = block.html
+                if number == lead_index and not (rule and story.title == rule.briefs):
+                    # 旧纯文字稿也能突出完整首句。已有链接、强调和增量标记保持原来的嵌套。
+                    key = html.escape(fact)
+                    if key and markup.startswith("<p>" + key):
+                        markup = "<p><strong>" + key + "</strong>" + markup[3+len(key):]
+                    markup = markup.replace("<p>", '<p class="story-lead">', 1)
+                fragments.append(markup)
                 continue
             target = f"evidence-{index}-{number}"
             hint = html.escape(block.caption or block.visual, quote=True)
-            jumps.append(f'<a href="#{target}" title="{hint}" aria-label="{html.escape(block.visual)}：{hint}">{html.escape(block.visual)}</a>')
+            jump_label = html.escape(block.visual) + (" · " + html.escape(block.caption) if block.caption else "")
+            jumps.append(f'<a href="#{target}" title="{hint}">{jump_label}</a>')
             fragments.append(f'<div id="{target}" class="visual-block">{block.html}</div>')
         shortcuts = '<span class="evidence-links">' + "".join(jumps) + '</span>' if jumps else ""
         # 相邻的说明与图表保留文档顺序，同一 HTML 可供双栏、窄屏与朗读使用。
@@ -762,7 +870,7 @@ def page(issue, label, date_label, meta):
         i = 0
         while i < len(story.blocks):
             fragment = fragments[i]
-            if fragment.startswith("<p>") and i + 1 < len(story.blocks) and story.blocks[i+1].visual:
+            if story.blocks[i].html.startswith("<p>") and i + 1 < len(story.blocks) and story.blocks[i+1].visual:
                 body.append('<div class="evidence-pair">' + fragment + fragments[i+1] + '</div>')
                 i += 2
             else:
@@ -772,23 +880,25 @@ def page(issue, label, date_label, meta):
             briefs = (f'<section class="daily-briefs" id="{period}-briefs"><h2>{title}</h2>'
                       f'<div class="briefs-body">{"".join(body)}</div></section>')
         else:
-            nav_title = html.escape(story.topic or story.title) if daily else topic + title
-            links.append(f'<li><a href="#story-{index}">{nav_title}</a>{shortcuts}</li>')
+            number_tag = f'<span class="section-no" aria-hidden="true">{index:02}</span>'
+            nav_label = topic + title
+            if fact and len(story.title) <= 9 and not topic and fact.rstrip("。！？") != story.title:
+                nav_label = f'<span class="topic">{title}</span>{html.escape(fact)}'
+            links.append(f'<li><a class="contents-story" href="#story-{index}">{number_tag}<span>{nav_label}</span></a>{shortcuts}</li>')
             heading = f'<strong class="revision-new">{title}</strong>' if story.title_new else f"<strong>{title}</strong>"
-            stories.append(f'<section class="story" id="story-{index}"><h2>{heading}</h2>{"".join(body)}</section>')
-    if briefs and links:
-        links.append(f'<li><a class="briefs-jump" href="#{period}-briefs">{rule.briefs}</a></li>')
-    guide = (f'<nav class="map" aria-label="主线导图"><h2>{"今日主线" if daily else "本期主线"}</h2><ul>'
-             + "".join(links) + "</ul></nav>" if len(links) > 1 else "")
-    # 日报先展示头条，再用短导航进入其它报道。周月和主题报沿用总览在前的顺序。
-    front = f'<div class="daily-front">{stories.pop(0)}{guide}</div>' if daily and stories else guide
+            stories.append(f'<section class="story" id="story-{index}"><h2>{number_tag}{heading}</h2>{"".join(body)}</section>')
+    briefs_link = f'<a class="briefs-jump" href="#{period}-briefs">{rule.briefs}</a>' if briefs else ""
+    guide = (f'<nav class="map edition-contents" aria-label="主线导图"><details open><summary>'
+             f'<h2>本期目录<small>{len(links)} 条主线</small></h2></summary><ol>'
+             + "".join(links) + "</ol>" + briefs_link + "</details></nav>" if links else "")
     metadata = "" if daily else f'<div class="meta">{html.escape(meta)}</div>'
     title = html.escape(issue.title)
+    edition_class = ' class="daily-edition"' if daily else ' class="topic-edition"' if label == "主题报" else ""
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>{title}</title><style>{STYLE}</style></head><body><main{' class="daily-edition"' if daily else ''}>
+<title>{title}</title><style>{STYLE}</style></head><body><main{edition_class}>
 <header><div class="mast"><span>技术观察 · {html.escape(label)}</span><time>{html.escape(date_label)}</time></div>
 <h1>{title}</h1>{metadata}</header>
-<div class="lead">{''.join(b.html for b in issue.intro)}</div>{front}
+<div class="lead">{''.join(b.html for b in issue.intro)}</div>{guide}
 <div class="stories">{''.join(stories)}</div>{briefs}</main></body></html>"""

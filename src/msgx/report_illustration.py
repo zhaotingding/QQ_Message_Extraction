@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import re
+from html import escape
 from io import BytesIO
 
 from PIL import Image, ImageDraw
@@ -24,6 +25,10 @@ OBJECTS = {
     "plan": r"需求拆解|任务单|任务清单",
     "agent": r"执行\s*Agent|执行助手|模型执行具体修改",
     "test": r"测试流程|运行测试|业务验收|人工验收",
+    "model": r"推理模型|本地模型|云模型|语言模型|模型权重",
+    "meter": r"用量|计费|配额|额度|速率上限",
+    "files": r"工作树|项目文件|文件夹|代码仓库|文档库",
+    "network": r"网关|反向连接|网络节点|局域网|路由器",
 }
 _ORDER = re.compile(r"随后|然后|再由|下一步交给")
 _RELATION = re.compile(
@@ -54,10 +59,20 @@ def from_items(mode, items, caption):
         return None
     subjects = []
     for icon, label in items:
-        if icon not in OBJECTS or not label.strip() or len(label.strip()) > 42:
+        if icon not in OBJECTS or not label.strip():
             return None
         subjects.append((icon, label.strip()))
     return mode, subjects, caption
+
+
+def short_label(label):
+    """优先取模型写出的对象或完整短语，详细条件由图下的展开说明保留。"""
+    if len(label) <= 42:
+        return label
+    prefix = re.match(r"(.{2,40}?)[：:，；。！？]", label)
+    if prefix:
+        return prefix[1].strip()
+    return label[:39].rstrip() + "…"
 
 
 _INK = "#203f46"
@@ -164,6 +179,39 @@ def _object(canvas, x, icon):
         line([(-65, 78), (0, 184), (65, 78)], _INK, 2)
         for dx, yy in (a, b, c, dot, (0, 184), (-65, 148), (65, 148)):
             oval(dx - 4, yy - 4, dx + 4, yy + 4, _AMBER)
+    elif icon == "model":
+        for y in (120, 92, 64):
+            poly([(-72, y), (0, y - 29), (72, y), (0, y + 30)], _TEAL if y != 64 else _FACE)
+            poly([(-72, y), (0, y + 30), (0, y + 41), (-72, y + 11)], _SIDE)
+            poly([(0, y + 30), (72, y), (72, y + 11), (0, y + 41)], _TEAL)
+        for dx in (-28, 0, 28):
+            oval(dx - 4, 60, dx + 4, 68, _AMBER)
+    elif icon == "meter":
+        oval(-72, 44, 72, 182, _TEAL)
+        oval(-59, 57, 59, 170, _FACE)
+        for a, b in [
+            ((-49, 109), (-40, 109)),
+            ((-36, 81), (-30, 88)),
+            ((0, 68), (0, 79)),
+            ((36, 81), (30, 88)),
+            ((49, 109), (40, 109)),
+        ]:
+            line([a, b], _SIDE, 4)
+        line([(-8, 130), (32, 91)], _INK, 5)
+        oval(-8, 119, 8, 135, _AMBER)
+    elif icon == "files":
+        poly([(-78, 76), (-78, 54), (-20, 54), (-5, 71), (76, 71), (76, 167), (-78, 167)], _SIDE)
+        box(-56, 67, 53, 148, _FACE, 4)
+        line([(-42, 83), (32, 83)], _TEAL, 4)
+        poly([(-77, 96), (83, 96), (66, 172), (-77, 172)], _TEAL)
+        box(-54, 114, -5, 124, _AMBER, 3)
+    elif icon == "network":
+        for dx, y in ((-59, 65), (63, 68), (6, 163)):
+            line([(0, 108), (dx, y)], _SIDE, 6)
+            box(dx - 16, y - 12, dx + 16, y + 12, _FACE, 5)
+        box(-30, 88, 30, 128, _TEAL, 7)
+        for dx in (-13, 0, 13):
+            oval(dx - 3, 104, dx + 3, 110, _AMBER)
     elif icon in ("plan", "test"):
         box(-55, 42, 55, 179, _TEAL, 8)
         box(-45, 57, 45, 169, _FACE, 3)
@@ -193,6 +241,25 @@ def _object(canvas, x, icon):
             oval(cx - 3 + shift, cy - 13, cx + 3 + shift, cy - 7, _AMBER)
             line([(cx + shift, cy - 6), (cx, cy + 4), (cx - 9 + shift, cy + 14)], _INK, 3)
             line([(cx, cy + 4), (cx + 10 - shift, cy + 12)], _INK, 3)
+
+
+def measurements(series):
+    """按已核对单位和零点的比例绘图，数值使用表内原始文字。"""
+    width, row_height = 620, 54
+    height = 20 + row_height * len(series)
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#e5eee5"/>',
+        '<g font-family="Segoe UI,Microsoft YaHei,sans-serif" font-size="19" fill="#203f46">',
+    ]
+    for i, (label, value, ratio) in enumerate(series):
+        y = 29 + i * row_height
+        parts.append(f'<text x="18" y="{y}">{escape(label)}</text>')
+        parts.append(f'<text x="602" y="{y}" text-anchor="end" font-weight="bold">{escape(value)}</text>')
+        parts.append(f'<rect x="18" y="{y + 8}" width="584" height="10" rx="3" fill="#c3d6cc"/>')
+        parts.append(f'<rect x="18" y="{y + 8}" width="{584 * ratio:.2f}" height="10" rx="3" fill="#377d76"/>')
+    parts.append("</g></svg>")
+    return "data:image/svg+xml;base64," + base64.b64encode("".join(parts).encode("utf-8")).decode("ascii")
 
 
 def png(mode, subjects):

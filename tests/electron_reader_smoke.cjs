@@ -39,7 +39,7 @@ module.exports = async function checkReaderAndUsage(evaluate, capture, frameValu
     const bounds = table.getBoundingClientRect();
     return bounds.width >= story.clientWidth - 2 && bounds.top >= note.bottom - 1;
   })()`)
-  await waitFrame('period', "document.querySelector('#story-1').getBoundingClientRect().top < document.querySelector('nav.map').getBoundingClientRect().top && !document.querySelector('.meta')")
+  await waitFrame('period', "document.querySelector('nav.map').getBoundingClientRect().bottom <= document.querySelector('#story-1').getBoundingClientRect().top + 1 && document.querySelectorAll('.contents-story').length===2 && !!document.querySelector('.story-lead') && !document.querySelector('.meta')")
   await frameValue('period', "document.querySelector('a[href=\"#daily-briefs\"]').click(); true")
   await waitFrame('period', "location.hash==='#daily-briefs' && document.querySelector('#daily-briefs').textContent.includes('可保存本地表格')")
   await frameValue('period', "document.querySelector('.evidence-links a').click(); true")
@@ -126,6 +126,7 @@ module.exports = async function checkReaderAndUsage(evaluate, capture, frameValu
   await reportTab('主题报')
   await wait(`!!document.querySelector('.topic-options [data-name="RAG"]') && !!document.querySelector('.topic-article iframe[src]')`, '主题候选或图文阅读未显示')
   await waitFrame('topic', "document.querySelector('p .revision-new')?.textContent==='追加召回结果。' && document.querySelector('p .revision-new').previousSibling.textContent==='旧信息。' && !!document.querySelector('figure.diagram') && !window.msgx")
+  await waitFrame('topic', "document.querySelector('.updated-visual .report-illustration img')?.naturalWidth>400 && document.querySelector('.edition-contents .evidence-links').textContent.includes('从文档到复验')")
   await capture?.('topic-report.png')
   await clickLabel('新建主题')
   await evaluate(`document.querySelector('input[aria-label="主题名称"]').focus(); true`)

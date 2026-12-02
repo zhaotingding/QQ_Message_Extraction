@@ -87,22 +87,52 @@ class PeriodPartsTests(unittest.TestCase):
         article = """<article><h2>实测</h2><p>VectorNode 的延迟为 18.75 ms。</p>
         <h2>设备</h2><p>另一组还在准备。</p><h2>今日简讯</h2>
         <figure><img data-image="9"><figcaption>现场照片</figcaption></figure></article>"""
-        for kind, expected in [("daily", 1), ("weekly", 2), ("monthly", 2)]:
+        for kind in ("daily", "weekly", "monthly"):
             for duplicate in (False, True):
                 issue = newspaper.prepare(article, "测试", S.md_to_html, set(),
                     lambda ident: "same" if duplicate else f"image-{ident}", period=kind,
                     photos={2: "VectorNode 实测延迟为 18.75 ms。"})
                 page = newspaper.page(issue, newspaper.PERIOD_LAYOUTS[kind].label, "", "")
-                self.assertEqual(page.count('<figure class="report-photo">'), 1 if duplicate else expected)
+                self.assertEqual(page.count('<figure class="report-photo">'), 1 if duplicate else 2)
                 self.assertIn("【配图 #2】", issue.stories[0].blocks[-1].text)
         several = "<article>" + "".join(
             f'<section><h2>进展{i}</h2><p>观察{i}。</p><figure><img data-image="{i}"></figure></section>'
             for i in range(1, 7)
         ) + "</article>"
-        for kind, maximum in [("daily", 1), ("weekly", 2), ("monthly", 3)]:
+        for kind, maximum in [("daily", 2), ("weekly", 5), ("monthly", 6)]:
             issue = newspaper.prepare(several, "合集", S.md_to_html, set(), lambda ident: f"image-{ident}", period=kind)
             page = newspaper.page(issue, newspaper.PERIOD_LAYOUTS[kind].label, "", "")
             self.assertEqual(page.count('<figure class="report-photo">'), maximum)
+
+    def test_each_main_story_gets_its_own_picture_and_a_linked_takeaway(self):
+        article = """<article><h1>发布进展</h1>
+        <section data-topic="入口"><h2>手机与网页分别开放入口</h2><p><strong>两端已开放访问。</strong>材料给出了操作界面。</p>
+        <figure><img data-image="42"><figcaption>手机与网页的实际入口</figcaption></figure>
+        <figure><img data-image="43"><figcaption>同一报道的补充截图</figcaption></figure></section>
+        <section data-topic="运行"><h2>执行与验收分工</h2><p>现在先分解任务，再由另一组执行验收。</p>
+        <figure data-illustration="process"><figcaption>从任务单到验收</figcaption><ol>
+        <li data-icon="plan">拆出任务单</li><li data-icon="test">独立验收</li></ol></figure></section></article>"""
+        issue = newspaper.prepare(article, "日报", S.md_to_html, set(), lambda ident: f"photo-{ident}", period="daily")
+        page = newspaper.page(issue, "日报", "", "")
+        self.assertEqual([[b.visual for b in s.blocks if b.visual] for s in issue.stories], [["配图"], ["示意图"]])
+        self.assertEqual(page.count('class="story-lead"'), 2)
+        toc = page.partition("<nav ")[2].partition("</nav>")[0]
+        self.assertIn('href="#story-2"', toc)
+        self.assertIn("执行与验收分工", toc)
+        self.assertIn("示意图 · 从任务单到验收", toc)
+        self.assertIn("手机与网页的实际入口", toc)
+        self.assertNotIn("data:image", issue.content)
+
+    def test_long_technical_conditions_keep_the_illustration_and_full_explanation(self):
+        long_label = "显存内解码：" + "相同量化权重和上下文窗口下，保留设备与测速条件。" * 3
+        source = (f'<article><h2>推理对照</h2><figure data-illustration="compare"><figcaption>内存放置对照</figcaption>'
+                  f'<ul><li data-icon="chip">{long_label}</li><li data-icon="server">主机内存</li></ul></figure></article>')
+        issue = newspaper.prepare(source, "月报", S.md_to_html, set(), lambda _: "", period="monthly")
+        page = newspaper.page(issue, "月报", "", "")
+        self.assertIn('alt="显存内解码、主机内存"', page)
+        self.assertIn('<details class="illustration-notes">', page)
+        self.assertIn(long_label, page)
+        self.assertIn(long_label, issue.content)
 
     def test_frozen_chunk_notes_keep_the_previous_request_signature(self):
         base = "已冻结的个人提示。"
@@ -123,11 +153,16 @@ class PeriodPartsTests(unittest.TestCase):
             return newspaper.page(issue,"日报","2026.12.01","隔离数据")
         page = document([("甲","10 ms"),("乙","20 ms")])
         self.assertEqual(page.count('class="bar-track"'),2)
+        self.assertIn('class="measurement-chart"', page)
+        self.assertIn("设备对照 · 实测延迟", page)
+        self.assertIn('src="data:image/svg+xml;base64,', page)
+        self.assertIn("测量条件与原始数据", page)
         self.assertIn('width:50.00%',page)
         self.assertIn('href="#evidence-1-2"',page)
         self.assertIn('id="evidence-1-2"',page)
         self.assertIn('class="evidence-pair"',page)
         self.assertNotIn('class="bar-track"',document([("甲","3 ms"),("乙","2 s")]))
+        self.assertNotIn('<figure class="measurement-chart">',document([("甲","3 ms"),("乙","2 s")]))
         self.assertNotIn('class="bar-track"',document([("甲","2.1"),("乙","1.9")],"版本"))
         self.assertEqual(newspaper.reading_layout(page),page)
         legacy=page.replace("font:17px/1.7","font:19px/1.7",1)
@@ -434,7 +469,7 @@ class PeriodSummaryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(html.count(detail), 1)
                 self.assertEqual(daily["content"].count(detail), 1)
         self.assertIn("乙版本补上断点恢复。", html)
-        self.assertLess(html.index('id="story-1"'), html.index('aria-label="主线导图"'))
+        self.assertLess(html.index('aria-label="主线导图"'), html.index('id="story-1"'))
         self.assertEqual(html.count('<section class="story"'), 2)
         self.assertLess(html.index('id="story-2"'), html.index('id="daily-briefs"'))
         self.assertIn('href="#daily-briefs"', html)

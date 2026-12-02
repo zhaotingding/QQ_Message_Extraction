@@ -50,7 +50,10 @@ def seed(root: Path) -> dict:
         store.start_topic("rag", "RAG", {})
         store.finish_topic("rag", [{"id":1, "title":"检索进展", "body":"旧信息。追加召回结果。", "title_new":False,
                                     "parts":[["旧信息。", False], ["追加召回结果。", True]],
-                                    "visual":{"kind":"steps","caption":"检索流程","items":["召回","评估"]}}], topic_sources, True,
+                                    "visual":{"kind":"steps","caption":"检索流程","items":["召回","评估"]},
+                                    "picture":{"kind":"illustration","mode":"process","caption":"从文档到复验","items":[
+                                        {"icon":"files","label":"载入文档"},{"icon":"test","label":"验收召回结果"}]},
+                                    "picture_new":True}], topic_sources, True,
                            meta={"keywords":["RAG","检索增强"],"overview":"新的复验结果可读。","baseline":False})
         # 这份历史周报只有数据库正文，阅读器应从同期已选本机图片恢复图文版。
         from PIL import Image
