@@ -10,6 +10,7 @@ from .runtime_paths import FROZEN, PROGRAM_ROOT
 
 # 源码启动默认沿用仓库资料；安装版由桌面入口传入独立资料根。
 ROOT = Path(os.environ["MSGX_ROOT"]) if os.environ.get("MSGX_ROOT") else PROGRAM_ROOT
+DEFAULT_DAILY_COST_CNY = 100.0
 
 DEFAULTS: dict = {
     "app": {
@@ -32,7 +33,7 @@ DEFAULTS: dict = {
         "vision_model": "deepseek-flash",
         "api_key_env": "DEEPSEEK_API_KEY",
         "api_key": "",
-        "max_daily_cost_cny": 10.0,
+        "max_daily_cost_cny": DEFAULT_DAILY_COST_CNY,
         # DeepSeek 官方峰谷 + 缓存命中的三档计价（元/百万 token，空闲时段价）
         "price_cache_hit_cny_per_mtok": 0.02,
         "price_cache_miss_cny_per_mtok": 1.00,

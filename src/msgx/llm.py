@@ -14,6 +14,7 @@ from typing import Callable
 import aiohttp
 
 from . import api_settings, credentials, security, pricing
+from .config import DEFAULT_DAILY_COST_CNY
 
 log = logging.getLogger("msgx.llm")
 
@@ -364,7 +365,7 @@ class LLM:
 
     def budget_wait_reason(self) -> str:
         spent = self.spent_today_cny()
-        limit = float(self.llm.get("max_daily_cost_cny", 10.0))
+        limit = float(self.llm.get("max_daily_cost_cny", DEFAULT_DAILY_COST_CNY))
         if spent < limit:
             return ""
         return f"今日模型预算已用尽（本地估算已用 ¥{spent:.2f}，日上限 ¥{limit:.2f}）"

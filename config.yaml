@@ -21,7 +21,7 @@ watch:
   groups: []
   names: {}
 
-# 未启用 api 时的旧 DeepSeek 参数。api_key_env 仅读系统环境，程序不加载 .env。
+# 每日预算对所有模型档案生效。以下旧 DeepSeek 连接参数用于未启用 api 的场合。
 llm:
   enabled: true
   base_url: https://api.deepseek.com
@@ -29,7 +29,7 @@ llm:
   vision_model: deepseek-flash
   api_key_env: DEEPSEEK_API_KEY
   api_key: ''
-  max_daily_cost_cny: 10.0
+  max_daily_cost_cny: 100.0  # 北京时间每日全部模型请求的本地估算上限（人民币元）。
   price_cache_hit_cny_per_mtok: 0.02
   price_cache_miss_cny_per_mtok: 1.0
   price_output_cny_per_mtok: 4.0

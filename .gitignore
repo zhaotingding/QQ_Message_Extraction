@@ -25,7 +25,8 @@ dist/
 /installed/
 node_modules/
 .vscode/*
-!.vscode/settings.json
 !.vscode/extensions.json
 .idea/
-/.vscode/settings.json
+/msgx-api*.yaml
+.playwright-cli/
+.ruff_cache/
