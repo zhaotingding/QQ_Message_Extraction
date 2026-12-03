@@ -204,11 +204,15 @@ class StatusPage:
         action = job.get("recovery_action")
         state = "disabled" if self._summary_retry_busy else "normal"
         self.btn_summary_retry.configure(text="查询原结果" if action in ("missing", "retrieve") else "确认补生成", state=state)
-        if action == "missing":
+        if action in ("missing", "terminal"):
             self.btn_summary_regenerate.configure(state=state, text="重新生成（可能再次计费）")
             self.btn_summary_regenerate.pack(side="right")
         else:
             self.btn_summary_regenerate.pack_forget()
+        if action == "terminal":
+            self.btn_summary_retry.pack_forget()
+        elif not self.btn_summary_retry.winfo_manager():
+            self.btn_summary_retry.pack(side="right")
 
 
     def retry_summary(self, *, regenerate: bool = False) -> None:
@@ -218,10 +222,12 @@ class StatusPage:
             return
         job = dict(self._summary_retry_jobs[index])
         retrieve_only = not regenerate and job.get("recovery_action") in ("retrieve", "missing")
-        if regenerate and job.get("recovery_action") != "missing":
+        if regenerate and job.get("recovery_action") not in ("missing", "terminal"):
+            return
+        if not regenerate and job.get("recovery_action") == "terminal":
             return
         title = "重新生成摘要" if regenerate else "确认补生成"
-        note = ("将使用原任务保存的材料和模型档案发起新请求。原请求费用未知，本次可能再次计费。"
+        note = ("将使用原任务保存的材料和模型档案发起新请求，本次可能再次计费。"
                 if regenerate else "此前请求可能已经计费，重新生成可能重复收费。已有成稿会优先复用。")
         if not retrieve_only and not messagebox.askyesno(title, f"{job['start_date']} — {job['end_date']}\n\n{note}", parent=self.root):
             self.status.set("已取消补生成，未提交请求")

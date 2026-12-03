@@ -182,26 +182,35 @@ class SummaryStore:
             if not changed.rowcount:
                 return False
             if mode == "regenerate":
-                # 只有指定响应的 GET 确认未找到、尚无本地结果时才能手动替换。保留原始请求标识。
+                # 已核实的 404，或已持久化且记过账的服务端失败终态，可经单独确认替换。
                 self._release_replacement_snapshot(key)
                 archived = self.conn.execute(
                     "INSERT INTO summary_request_replacements"
-                    "(kind,start_date,end_date,response_id,request_id,started_at,confirmed_at,profile_id,model,signature,metadata)"
+                    "(kind,start_date,end_date,response_id,request_id,started_at,confirmed_at,profile_id,model,signature,metadata,prior_status,error_code)"
                     " SELECT kind,start_date,end_date,response_id,request_id,started_at,?,"
                     " json_extract(metadata,'$.active_api_profile'),json_extract(metadata,'$.api.model'),"
-                    " json_extract(metadata,'$.signature'),metadata FROM summary_requests"
-                    + where + " AND lookup_missing=1 AND response_id<>'' AND result='' AND accounted=0"
+                    " json_extract(metadata,'$.signature'),metadata,coalesce(json_extract(nullif(result,''),'$.response_status'),'not_found'),"
+                    " coalesce(json_extract(nullif(result,''),'$.response_error_code'),'') FROM summary_requests"
+                    + where + " AND response_id<>'' AND ((lookup_missing=1 AND result='' AND accounted=0)"
+                    " OR (accounted=1 AND json_extract(nullif(result,''),'$.response_status') IN ('failed','cancelled')))"
                     " AND json_type(metadata,'$.report_info.prepared.blocks')='array'", (now, *key))
                 if not archived.rowcount:
-                    raise ValueError("只有已确认找不到原响应且保留了材料的任务可以重新生成")
+                    raise ValueError("请先核对原响应状态和保存的材料，再确认重新生成")
                 self.conn.execute("DELETE FROM summary_requests" + where, key)
             elif mode == "retrieve":
                 retained = self.conn.execute("UPDATE summary_requests SET lookup_missing=0" + where
-                                             + " AND response_id<>'' AND result=''", key)
+                                             + " AND response_id<>'' AND (result='' OR accounted=0)", key)
                 if not retained.rowcount:
                     raise ValueError("原请求状态已变化，请刷新")
             else:
                 # 旧客户端的普通补生成继续保留已接受、尚无结果的 ID。
+                terminal = self.conn.execute("SELECT json_extract(nullif(result,''),'$.response_status'), accounted,"
+                                             " response_id<>'' AND json_type(metadata,'$.report_info.prepared.blocks')='array' FROM summary_requests"
+                                             + where, key).fetchone()
+                if terminal and terminal[2] and terminal[0] in ("failed", "cancelled"):
+                    if terminal[1]:
+                        raise ValueError("服务端已结束这份请求，请单独确认使用原材料重新生成")
+                    return True  # 已保存终态、尚未记账，此次只完成本地恢复。
                 discarded = self.conn.execute("DELETE FROM summary_requests" + where +
                     " AND result<>'' AND json_extract(result,'$.choices[0].finish_reason')<>'stop'", key)
                 if discarded.rowcount:
@@ -215,7 +224,13 @@ class SummaryStore:
         return [dict(row) for row in self.conn.execute(
             "SELECT j.*,CASE WHEN j.state IN ('pending','running','retry','blocked') AND r.response_id<>'' AND r.result='' THEN"
             " CASE WHEN j.state='blocked' AND r.lookup_missing=1 AND r.accounted=0 THEN 'missing' ELSE 'retrieve' END"
-            " ELSE 'retry' END AS recovery_action"
+            " WHEN j.state='blocked' AND r.response_id<>'' AND r.accounted=1"
+            " AND json_extract(nullif(r.result,''),'$.response_status') IN ('failed','cancelled')"
+            " AND json_type(r.metadata,'$.report_info.prepared.blocks')='array' THEN 'terminal'"
+            " WHEN j.state='blocked' AND r.response_id<>'' AND r.result<>'' AND r.accounted=0 THEN 'retrieve'"
+            " ELSE 'retry' END AS recovery_action,"
+            " CASE WHEN j.state='blocked' THEN json_extract(nullif(r.result,''),'$.response_status') END AS provider_status,"
+            " CASE WHEN j.state='blocked' THEN json_extract(nullif(r.result,''),'$.response_error_code') END AS provider_code"
             " FROM summary_jobs j LEFT JOIN summary_requests r USING(kind,start_date,end_date)"
             f" WHERE j.state IN ({marks}) ORDER BY j.updated_at DESC", states)]
 

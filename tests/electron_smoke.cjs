@@ -227,6 +227,14 @@ async function run() {
     assert.equal(await evaluate("document.querySelector('.status-summary').textContent.includes('隔离请求失败示例')"), false)
     const missingRow = "[...document.querySelectorAll('.summary-retry')].find(r=>r.textContent.includes('服务端找不到原响应'))"
     const oldRow = "[...document.querySelectorAll('.summary-retry')].find(r=>r.textContent.includes('旧记录提示 HTTP 404'))"
+    const failedRow = "[...document.querySelectorAll('.summary-retry')].find(r=>r.textContent.includes('server_error'))"
+    assert.deepEqual(await evaluate(`[...${failedRow}.querySelectorAll('button')].map(b=>b.textContent)`), ['重新生成日报'])
+    assert.ok(!await evaluate(failedRow + ".textContent.includes('输出额度')"))
+    await evaluate(failedRow + ".querySelector('button').click()")
+    await wait(() => evaluate("document.querySelector('.action-confirm[open] p')?.textContent.includes('server_error')"),
+      '服务端已失败的请求应说明终态并单独确认')
+    await evaluate("document.querySelector('.action-confirm .confirm-no').click()")
+    await wait(() => evaluate("!document.querySelector('.action-confirm[open]')"), '取消终态重生成失败')
     assert.deepEqual(await evaluate(`[...${oldRow}.querySelectorAll('button')].map(b=>b.textContent)`), ['查询原结果'])
     assert.deepEqual(await evaluate(`[...${missingRow}.querySelectorAll('button')].map(b=>b.textContent)`), ['查询原结果', '重新生成日报'])
     const missingJob = await evaluate("window.msgx.call('status.read').then(s=>s.health.summary_schedule.failures.find(j=>j.recovery_action==='missing'))")

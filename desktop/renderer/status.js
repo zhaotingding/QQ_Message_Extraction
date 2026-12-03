@@ -104,16 +104,19 @@ export function mount(container, app) {
 
   function recoveryControls(job, label) {
     const period = job.start_date + ' — ' + job.end_date
-    if (job.recovery_action === 'missing' || job.recovery_action === 'retrieve') {
+    if (job.recovery_action === 'missing' || job.recovery_action === 'terminal') {
+      const missing = job.recovery_action === 'missing'
+      const reason = missing ? '服务端找不到原响应（404）' : job.error
+      return [el('small', {'data-tone':'failure'}, reason + '。重新生成可能再次计费。'),
+        missing ? button('查询原结果', () => operate('status.retrySummary', {...job, retrieve_only: true})) : null,
+        button('重新生成' + label, async () => {
+          if (await app.confirm('重新生成' + label, period + '：' + reason + '。将使用原任务保存的材料和模型档案发起新请求，本次可能再次计费。')) {
+            await operate('status.regenerateSummary', {...job, confirmed: true})
+          }
+        })]
+    }
+    if (job.recovery_action === 'retrieve') {
       const query = button('查询原结果', () => operate('status.retrySummary', {...job, retrieve_only: true}))
-      if (job.recovery_action === 'missing') {
-        return [el('small', {'data-tone':'failure'}, '服务端找不到原响应（404）。重新生成可能再次计费。'),
-          query, button('重新生成' + label, async () => {
-            if (await app.confirm('重新生成' + label, period + ' 的原响应已查不到。将使用原任务保存的材料和模型档案发起新请求。原请求费用未知，本次可能再次计费。')) {
-              await operate('status.regenerateSummary', {...job, confirmed: true})
-            }
-          })]
-      }
       const legacy = /^HTTP 404\b/.test(job.error || '')
       return [legacy ? el('small', {}, '旧记录提示 HTTP 404，请先查询原结果。') : null, query]
     }

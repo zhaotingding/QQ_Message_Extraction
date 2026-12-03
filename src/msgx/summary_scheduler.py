@@ -6,7 +6,7 @@ import time
 from datetime import date, datetime, time as datetime_time, timedelta
 from . import security
 from .llm import (APIRequestRejected, BackgroundQueryUnavailable, BackgroundResponseNotFound,
-                  BackgroundResponsePending, BudgetExceeded, IncompleteResponse, RetryableRequestError)
+                  BackgroundResponsePending, BudgetExceeded, IncompleteResponse, RetryableRequestError, provider_terminal_error)
 from .summarize import MissingSummary, period_parts, summary_chars
 
 from .time_rules import BEIJING as SHANGHAI
@@ -212,6 +212,8 @@ class SummaryScheduler:
                         PERIOD_NAMES[kind], start, end, detail, when)
             elif isinstance(cause, BackgroundResponseNotFound) or (resuming and isinstance(cause, APIRequestRejected)):
                 log.warning("自动%s取回失败：%s 至 %s，状态 %s（%s）", PERIOD_NAMES[kind], start, end, state, detail)
+            elif isinstance(cause, IncompleteResponse) and cause.finish_reason in ("failed", "cancelled"):
+                log.warning("自动%s生成已结束：%s 至 %s，状态 %s（%s）", PERIOD_NAMES[kind], start, end, state, detail)
             else:
                 log.warning("自动%s失败：%s 至 %s，第 %d 次，状态 %s（%s）",
                             PERIOD_NAMES[kind], start, end, attempts, state, type(exc).__name__)
@@ -345,6 +347,13 @@ class SummaryScheduler:
                      for kind, day in next_dates.items()}
         jobs = self.store.summary_jobs_in_state("running", "pending", "retry", "waiting", "blocked")
         schedule = dict(self.summary_schedule)
+        # 早期快照只把 failed 保存为 response_status，原任务提示可能仍写着输出额度。
+        for job in jobs:
+            status, code = job.pop("provider_status"), job.pop("provider_code")
+            if job["recovery_action"] == "terminal":
+                job["error"] = provider_terminal_error(status, code)
+                if all(job[k] == schedule.get(k) for k in ("state", "kind", "start_date", "end_date")):
+                    schedule["message"] = job["error"]
         current = next((job for job in jobs if job["recovery_action"] == "retrieve"
                         and job["state"] in ("running", "retry", "pending")
                         and all(job[k] == schedule.get(k) for k in ("state", "kind", "start_date", "end_date"))), None)

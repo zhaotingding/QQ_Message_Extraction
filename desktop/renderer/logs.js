@@ -11,7 +11,7 @@ function logTone(line) {
   // 旧日志把等待原响应也写作“失败”。只有明确的后台查询重试使用等待色。
   if (body.startsWith('后台结果待取回 · ') ||
       /^自动[日周月]报(?:取回)?失败：.*，状态 retry（(?:BackgroundResponsePending|后台结果查询|后台摘要仍在生成)/.test(body)) return 'pending'
-  if (/^(?:LLM 请求(?:最终)?失败|API (?:请求(?:失败|被拒绝|中断)|输出未完成)|自动(?:日|周|月)报失败)/.test(body)
+  if (/^(?:LLM 请求(?:最终)?失败|API (?:请求(?:失败|被拒绝|中断)|输出未完成|服务端生成失败|服务端已取消生成)|自动(?:日|周|月)报失败)/.test(body)
       || /^API 响应头已收到：HTTP [45]\d\d\b/.test(body)
       || (level === 'WARNING' && /失败|中断|超时|异常|错误|离线/.test(body))) return 'failure'
   if (/^(?:API (?:开始上传|请求体已提交|响应头已收到)|自动摘要后台任务已接受|摘要生成进度：|正在(?:请求|生成|接收))/.test(body)) return 'pending'

@@ -80,6 +80,9 @@ class RecoveryTests(unittest.TestCase):
             old.execute("CREATE TABLE summary_requests(kind TEXT,start_date TEXT,end_date TEXT,response_id TEXT,"
                         "request_id TEXT,started_at REAL,metadata TEXT,result TEXT,accounted INTEGER,"
                         "PRIMARY KEY(kind,start_date,end_date))")
+            old.execute("CREATE TABLE summary_request_replacements(kind TEXT,start_date TEXT,end_date TEXT,"
+                        "response_id TEXT,request_id TEXT,started_at REAL,confirmed_at REAL,profile_id TEXT,"
+                        "model TEXT,signature TEXT,metadata TEXT,PRIMARY KEY(kind,start_date,end_date,response_id,confirmed_at))")
             info = {"signature":"old", "api":{"model":"example"}, "active_api_profile":"test",
                     "report_info":{"prepared":{"blocks":[["原材料",[3]]]}}}
             old.execute("INSERT INTO summary_requests VALUES(?,?,?,?,?,?,?,?,?)",
@@ -113,6 +116,8 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(second.replacement_snapshot(self.key), info)
                 self.assertIsNone(second.summary_request(self.key))
                 self.assertEqual(second.conn.execute("SELECT count(*) FROM summary_request_replacements").fetchone()[0], 1)
+                self.assertEqual(tuple(second.conn.execute("SELECT prior_status,error_code FROM summary_request_replacements").fetchone()),
+                                 ("not_found",""))
             finally:
                 second.close()
                 first.close()
@@ -133,6 +138,31 @@ class RecoveryTests(unittest.TestCase):
         self.store.add_summary("digest", start, end, 1, "已经完成", "daily")
         self.assertEqual(self.pipe.retry_summary_job(*self.key, confirmed=True, revision=100)["state"], "done")
         self.assertEqual(self.store.summary_job(*self.key)["attempts"], 3)
+
+    def test_legacy_failed_result_uses_provider_status_and_keeps_original_input(self):
+        meta = {"signature":"signature", "api":{"model":"fixture"}, "active_api_profile":"test",
+                "report_info":{"prepared":{"blocks":[["旧稿的原材料",[1]]]}}}
+        self.store.start_summary_request(self.key, meta, 80)
+        self.store.update_summary_request(self.key, response_id="resp_failed",
+            result={"response_status":"failed","choices":[{"finish_reason":"incomplete","message":{"content":""}}]})
+        # 未记账的终态优先本地恢复。兼容旧响应里误报 incomplete 的 finish_reason。
+        with self.assertRaises(ValueError):
+            self.store.retry_summary_job(*self.key,100,101,mode="regenerate")
+        self.assertEqual(self.store.summary_request(self.key)["result"]["response_status"],"failed")
+        self.store.conn.execute("UPDATE summary_requests SET accounted=1")
+        self.store.conn.commit()
+        self.store.save_summary_job(*self.key, "blocked", now=110, error="模型输出未完成，请检查输出额度")
+        self.pipe.summary_schedule = dict(kind=self.key[0],start_date=self.key[1],end_date=self.key[2],state="blocked")
+        view = self.pipe.summary_schedule_status()
+        self.assertEqual(view["failures"][0]["recovery_action"], "terminal")
+        self.assertIn("服务端生成失败",view["message"])
+        self.assertNotIn("输出额度",view["failures"][0]["error"])
+        with self.assertRaises(ValueError):
+            self.pipe.retry_summary_job(*self.key,confirmed=True,revision=110)
+        self.pipe.retry_summary_job(*self.key,confirmed=True,revision=110,mode="regenerate")
+        self.assertEqual(self.store.replacement_snapshot(self.key),meta)
+        self.assertEqual(tuple(self.store.conn.execute("SELECT prior_status,error_code FROM summary_request_replacements").fetchone()),
+                         ("failed",""))
 
     def test_interrupted_replacement_with_unknown_submission_needs_confirmation_again(self):
         meta = {"signature":"sig", "active_api_profile":"test", "api":{"model":"fixture"},

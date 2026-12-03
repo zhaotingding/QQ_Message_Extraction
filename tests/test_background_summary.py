@@ -418,14 +418,42 @@ class BackgroundSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(sent), 2)
 
     async def test_terminal_failure_is_not_saved_as_report_or_reposted(self):
-        self.llm._retrieve_response = AsyncMock(return_value=await self.llm._read_response(response("failed")))
+        failed = response("failed")
+        body = json.loads(await failed.text())
+        body["error"] = {"type":"server_error", "code":"server_error", "message":"不应回显的原始错误"}
+        failed.text = AsyncMock(return_value=json.dumps(body))
+        self.llm._retrieve_response = AsyncMock(return_value=await self.llm._read_response(failed))
         with patch("msgx.llm.asyncio.sleep", new=AsyncMock()):
             for _ in range(2):
-                with self.assertRaises(IncompleteResponse):
+                with self.assertRaisesRegex(IncompleteResponse, "服务端生成失败.*server_error") as err:
                     await self.run_daily()
+                self.assertNotIn("输出额度", str(err.exception))
         self.assertEqual(len(self.posts), 1)
-        self.assertEqual(len(self.store.api_usage_details()["items"]), 1)
+        ledger = self.store.api_usage_details()["items"]
+        self.assertEqual(len(ledger), 1)
+        self.assertIsNone(ledger[0]["cost_cny"])
+        self.assertIn("server_error", ledger[0]["status"])
+        saved = self.store.summary_request(self.key)
+        self.assertNotIn("不应回显", json.dumps(saved["result"],ensure_ascii=False))
+        self.store.save_summary_job(*self.key, "blocked", now=100, error=str(err.exception))
+        self.assertEqual(self.store.summary_jobs_in_state("blocked")[0]["recovery_action"], "terminal")
+        with self.assertRaises(ValueError):
+            self.store.retry_summary_job(*self.key, 100, 105, mode="retrieve")
+        self.assertTrue(self.store.retry_summary_job(*self.key, 100, 110, mode="regenerate"))
+        self.assertEqual(self.store.replacement_snapshot(self.key)["report_info"], saved["metadata"]["report_info"])
+        archived = self.store.conn.execute("SELECT prior_status, error_code FROM summary_request_replacements").fetchone()
+        self.assertEqual(tuple(archived), ("failed","server_error"))
         self.assertIsNone(self.store.summary_for_window("daily", *Pipeline._period_bounds(date(2026, 10, 8), date(2026, 10, 9))))
+        self.store.conn.execute("DELETE FROM messages")
+        self.store.conn.commit()
+        self.fail_get = False
+        with patch("msgx.config.api_key", return_value="synthetic-key"), patch("msgx.llm.asyncio.sleep", new=AsyncMock()):
+            report = await self.run_daily()
+        self.assertEqual(report["content"], self.response_text)
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.posts[0][1]["input"], self.posts[1][1]["input"])
+        self.assertEqual(len(self.store.api_usage_details()["items"]), 2)
+        self.assertIsNone(self.store.replacement_snapshot(self.key))
 
     async def test_cancellation_after_ack_preserves_retrievable_task(self):
         self.llm._retrieve_response = AsyncMock(side_effect=asyncio.CancelledError)

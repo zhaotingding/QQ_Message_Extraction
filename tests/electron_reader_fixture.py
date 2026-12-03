@@ -38,6 +38,15 @@ def seed(root: Path) -> dict:
                 store.mark_response_missing(key, ident)
             store.save_summary_job(*key, "blocked", now=now-1, error="HTTP 404：API 请求未成功")
         poll_day = today - timedelta(days=74)
+        failed_day = poll_day - timedelta(1)
+        failed_key = ("daily",failed_day.isoformat(),(failed_day+timedelta(1)).isoformat())
+        store.start_summary_request(failed_key, {"api":{"model":"test"},"active_api_profile":"test","signature":"terminal",
+            "report_info":{"prepared":{"blocks":[["隔离材料",[]]]}}}, now-400)
+        store.update_summary_request(failed_key, response_id="resp_offline_server_failure",
+            result={"response_status":"failed","response_error_code":"server_error",
+                    "choices":[{"finish_reason":"incomplete","message":{"content":""}}]})
+        store.conn.execute("UPDATE summary_requests SET accounted=1 WHERE kind=? AND start_date=? AND end_date=?", failed_key)
+        store.save_summary_job(*failed_key,"blocked",now=now-5,error="旧版提示：检查输出额度")
         poll_key = ("daily", poll_day.isoformat(), (poll_day + timedelta(days=1)).isoformat())
         store.start_summary_request(poll_key, {"signature":"isolated-poll"}, now-300)
         store.update_summary_request(poll_key, response_id="resp_offline_wait")

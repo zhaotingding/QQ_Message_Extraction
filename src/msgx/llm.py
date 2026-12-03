@@ -84,15 +84,24 @@ def _http_error(status: int, body: str, headers, summary: str = "API 请求未�
     return f"HTTP {status}：{summary}；{detail}（原始响应已隐藏）"
 
 
-class IncompleteResponse(RuntimeError):
-    """接口已返回并计费，但正文没有完整结束；保留原文供摘要保存残稿。"""
+def provider_terminal_error(status, code=""):
+    """仅展示服务端的终态及短错误码，兼容旧库只有 response_status 的结果。"""
+    if status not in ("failed", "cancelled"):
+        return ""
+    label = "服务端生成失败" if status == "failed" else "服务端已取消生成"
+    safe_code = _safe_request_id(code)
+    return f"{label}（{safe_code}）" if safe_code else label
 
-    def __init__(self, content: str, finish_reason: str, max_tokens: int, output_tokens):
+
+class IncompleteResponse(RuntimeError):
+    """响应已结束，保留已有正文与返回的用量；未返回用量时费用未知。"""
+
+    def __init__(self, content: str, finish_reason: str, max_tokens: int, output_tokens, *, provider_code=""):
         self.content = content
         self.finish_reason = finish_reason
         self.max_tokens = max_tokens
         self.output_tokens = output_tokens
-        super().__init__(
+        super().__init__(provider_terminal_error(finish_reason, provider_code) or
             f"模型输出未完成（finish_reason={finish_reason}，输出 {output_tokens} Token，"
             f"max_tokens={max_tokens}）；请检查输出额度或模型返回原因，本次未自动重试"
         )
@@ -435,9 +444,10 @@ class LLM:
         choice = (data.get("choices") or [{}])[0]
         finish_reason = choice.get("finish_reason") or "missing"
         content = (choice.get("message") or {}).get("content") or ""
-        complete = finish_reason == "stop" and bool(content.strip())
+        terminal_error = provider_terminal_error(data.get("response_status"), data.get("response_error_code"))
+        complete = not terminal_error and finish_reason == "stop" and bool(content.strip())
         reason = "stop/empty_content" if finish_reason == "stop" and not content.strip() else finish_reason
-        status = "完成" if complete else f"输出未完成（{reason}）"
+        status = terminal_error or ("完成" if complete else f"输出未完成（{reason}）")
         if official and configured_tier == "flex" and requested_tier == "default":
             status += "，Flex资源不足已转Standard"
         if usage is None:
@@ -462,6 +472,9 @@ class LLM:
                      (usage or {}).get("prompt_tokens", "未知"), (usage or {}).get("completion_tokens", "未知"))
             excerpt = " ".join(content.split())[:160]
             log.info("API 内容摘要 · %s · %s", purpose, security.redact(excerpt))
+        elif terminal_error:
+            log.warning("API %s · %s · 输入 %s / 输出 %s Token", terminal_error, purpose,
+                        (usage or {}).get("prompt_tokens", "未知"), (usage or {}).get("completion_tokens", "未知"))
         else:
             log.warning("API 输出未完成 · %s · finish_reason=%s · 输入 %s / 输出 %s Token · max_tokens=%s",
                         purpose, reason, (usage or {}).get("prompt_tokens", "未知"),
@@ -532,8 +545,12 @@ class LLM:
         data = await self._accounted_post(payload, purpose, source_ids, request_key, metadata)
 
         choice = (data.get("choices") or [{}])[0]
+        content = (choice.get("message") or {}).get("content") or ""
+        if data.get("response_status") in ("failed", "cancelled"):
+            raise IncompleteResponse(content, data["response_status"], budget,
+                                     (data.get("usage") or {}).get("completion_tokens", "未知"),
+                                     provider_code=data.get("response_error_code"))
         if require_complete:
-            content = (choice.get("message") or {}).get("content") or ""
             finish_reason = choice.get("finish_reason") or "missing"
             if finish_reason != "stop" or not content.strip():
                 reason = "stop/empty_content" if finish_reason == "stop" else finish_reason
@@ -894,9 +911,18 @@ class LLM:
             normalized = {"prompt_tokens": usage["input_tokens"], "completion_tokens": usage["output_tokens"],
                           "prompt_cache_hit_tokens": (usage.get("input_tokens_details") or {}).get("cached_tokens", 0),
                           "prompt_cache_write_tokens": (usage.get("input_tokens_details") or {}).get("cache_write_tokens")}
+        finish = "incomplete"
+        if status == "completed":
+            finish = "stop"
+        elif status in ("failed", "cancelled"):
+            finish = status
         result = {"response_id": _safe_request_id(data.get("id")), "response_status": status,
-                  "choices": [{"message": {"content": text},
-                             "finish_reason": "stop" if status == "completed" else "incomplete"}], "usage": normalized}
+                  "choices": [{"message": {"content": text}, "finish_reason": finish}], "usage": normalized}
+        error = data.get("error")
+        if status == "failed" and isinstance(error, dict):
+            code = _safe_request_id(error.get("code")) or _safe_request_id(error.get("type"))
+            if code:
+                result["response_error_code"] = code
         if data.get("service_tier"):
             result["service_tier"] = data["service_tier"]
         request_id = _safe_request_id(headers.get("x-request-id")) or _safe_request_id(data.get("request_id"))

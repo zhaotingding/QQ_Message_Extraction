@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS summary_request_replacements (
   response_id TEXT NOT NULL, request_id TEXT NOT NULL, started_at REAL NOT NULL,
   confirmed_at REAL NOT NULL, profile_id TEXT NOT NULL, model TEXT NOT NULL,
   signature TEXT NOT NULL, metadata TEXT NOT NULL,
+  prior_status TEXT NOT NULL DEFAULT 'not_found', error_code TEXT NOT NULL DEFAULT '',
   PRIMARY KEY(kind,start_date,end_date,response_id,confirmed_at)
 );
 
@@ -261,6 +262,8 @@ class Store(MessageStore, SummaryStore, TopicStore, UsageStore, ImageAnalysisSto
                            ("cache_write_tokens", "INTEGER"))),
             ("summaries", (("source_sig", "TEXT NOT NULL DEFAULT ''"),)),
             ("summary_requests", (("lookup_missing", "INTEGER NOT NULL DEFAULT 0"),)),
+            ("summary_request_replacements", (("prior_status", "TEXT NOT NULL DEFAULT 'not_found'"),
+                                              ("error_code", "TEXT NOT NULL DEFAULT ''"))),
             ("message_images", IMAGE_COLUMNS),
         ):
             cols = {c[1] for c in self.conn.execute(f"PRAGMA table_info({table})")}
