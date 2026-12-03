@@ -22,7 +22,7 @@ function logTone(line) {
 
 export function mount(container, app) {
   let live = true, logReading = false, logRequest = 0
-  const logLabels = { service: '服务日志', napcat: '协议端日志' }
+  const logLabels = { service: '服务日志', napcat: '协议端日志', output: '服务原始输出' }
   const logSource = el('select', { 'aria-label': '日志来源' },
     Object.entries(logLabels).map(([value, title]) => el('option', { value }, title)))
   const logs = Object.fromEntries(Object.entries(logLabels).map(([source, title]) => [

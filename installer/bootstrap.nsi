@@ -18,7 +18,11 @@ Section
   DetailPrint "正在下载消息萃取主程序…"
   inetc::get /CAPTION "下载消息萃取主程序" "${CORE_URL}" "$1" /END
   Pop $0
+  StrCmp $0 "Cancelled" cancelled
   StrCmp $0 "OK" verify failed
+  cancelled:
+  SetErrorLevel 1
+  Quit
   verify:
   Push "SHA2-256"
   Push "$1"

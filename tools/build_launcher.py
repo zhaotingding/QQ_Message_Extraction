@@ -40,8 +40,13 @@ def main() -> int:
         backup.mkdir(parents=True, exist_ok=True)
         shutil.copy2(target, backup / f"QQ_Message_Extraction-{datetime.now():%Y%m%d-%H%M%S}.exe")
     staged = target.with_suffix(".new.exe")
-    shutil.copy2(work / "dist" / target.name, staged)
-    staged.replace(target)
+    try:
+        shutil.copy2(work / "dist" / target.name, staged)
+        staged.replace(target)
+    except PermissionError as exc:
+        raise SystemExit(f"无法替换启动器，请关闭正在运行的启动器后重试：{target}") from exc
+    finally:
+        staged.unlink(missing_ok=True)
     if sys.platform == "win32":
         refresh_shell_icon(target)
     print(f"启动器已更新：{target}；图标：{icon or '默认图标'}")

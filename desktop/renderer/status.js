@@ -188,7 +188,7 @@ export function mount(container, app) {
   }
 
   async function refresh() {
-    if (!live || loading) return
+    if (document.hidden || !live || loading) return
     loading = true
     const epoch = statusEpoch
     try {
@@ -240,6 +240,7 @@ export function mount(container, app) {
 
   enable()
   void refresh()
+  document.addEventListener('visibilitychange', refresh)
   const timer = setInterval(refresh, 2000)
-  return () => { live = false; clearInterval(timer); cleanupMessages() }
+  return () => { live = false; clearInterval(timer); document.removeEventListener('visibilitychange', refresh); cleanupMessages() }
 }

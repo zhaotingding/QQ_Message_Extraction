@@ -108,6 +108,12 @@ public static class MsgxRelocationLocation {
             throw '原程序或卸载器不完整，无法安全迁移。'
         }
     }
+    $programPrefix = $old.Full.TrimEnd('\') + '\'
+    $inUse = Get-Process | Where-Object {
+        $_.ProcessName -eq [IO.Path]::GetFileNameWithoutExtension($ExecutableName) -or
+            ($_.Path -and $_.Path.StartsWith($programPrefix, [StringComparison]::OrdinalIgnoreCase))
+    } | Select-Object -First 1
+    if ($inUse) { throw "请先正常关闭运行中的程序 $($inUse.ProcessName)，再迁移安装目录。" }
     foreach ($name in @('.ui', 'data', 'config.yaml')) {
         if (Test-Path -LiteralPath (Join-Path $old.Full $name)) {
             throw '原程序目录内还有应用资料，无法安全迁移。'

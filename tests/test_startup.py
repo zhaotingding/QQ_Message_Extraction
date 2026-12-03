@@ -50,7 +50,7 @@ class LauncherTests(IsolatedToolTest):
     def gui_entry(self):
         self.launcher.GUI_ENTRY.parent.mkdir(parents=True, exist_ok=True)
         self.launcher.GUI_ENTRY.touch()
-        source = self.folder / "src/msgx/gui.py"
+        source = self.folder / "src/msgx/electron_launcher.py"
         source.parent.mkdir(parents=True, exist_ok=True)
         source.touch()  # 环境失败测试须先满足源码完整性门槛。
 

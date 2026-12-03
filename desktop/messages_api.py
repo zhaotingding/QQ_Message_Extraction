@@ -5,11 +5,23 @@ from pathlib import Path
 
 from msgx import prefs
 from msgx.message_keywords import compile_rules, detail_marks, keyword_preview, matching_message
-from msgx.ui.common import open_path
+from msgx.runtime_paths import open_path
 
 
 def _saved_rules(ctx):
     return prefs.load(ctx.prefs_file).get("message_keywords") or []
+
+
+def _compiled_rules(ctx):
+    try:
+        modified = ctx.prefs_file.stat().st_mtime_ns
+    except FileNotFoundError:
+        modified = None
+    cached = getattr(ctx, "_keyword_cache", None)
+    if cached is None or cached[0] != modified:
+        cached = (modified, compile_rules(_saved_rules(ctx)))
+        ctx._keyword_cache = cached
+    return cached[1]
 
 
 def _decorate(rows, rules, *, keyword_page=False, departed=()):
@@ -91,7 +103,7 @@ def _recent(ctx, payload):
         except FileNotFoundError:
             pass
     try:
-        rules = compile_rules(_saved_rules(ctx))
+        rules = _compiled_rules(ctx)
     except ValueError as exc:
         # 镜像旧窗口行为：坏规则需要修正，正常消息仍然可读。
         rules = ()
@@ -123,7 +135,7 @@ def handle(ctx, action, payload):
     if action == "messages.recent":
         return _recent(ctx, payload)
     if action == "messages.detail-marks":
-        rules = compile_rules(_saved_rules(ctx))
+        rules = _compiled_rules(ctx)
         return [detail_marks(rules, field) for field in payload["fields"]]
     if action == "messages.rules-read":
         return {"rules": _saved_rules(ctx)}
@@ -134,7 +146,7 @@ def handle(ctx, action, payload):
             prefs.update({"message_keywords": labels}, ctx.prefs_file)
         return {"rules": labels}
     if action in ("messages.keywords", "messages.context"):
-        rules = compile_rules(_saved_rules(ctx))
+        rules = _compiled_rules(ctx)
         departed = set()
         try:
             cfg = ctx.service_cfg if ctx.service_running and ctx.service_cfg else ctx.cfg

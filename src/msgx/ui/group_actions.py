@@ -127,6 +127,8 @@ class GroupActionsPanel:
             self.status.set(data["note"])
             self._poll()
         elif data:
+            if action == "confirm" and data.get("kind") == "broadcast":
+                self._remember_broadcast_groups([str(g["group_id"]) for g in data["groups"]])
             self.job_id, self.job_proc = data["id"], proc
             self.results.delete(*self.results.get_children())
             for group in data["groups"]:
@@ -196,9 +198,13 @@ class GroupActionsPanel:
     def _selected_groups(self) -> list[str]:
         return [gid for gid in self._group_order if self._group_vars[gid].get()]
 
-    def _check_all(self, value: bool) -> None:
+    def _clear_selection(self) -> None:
         for var in self._group_vars.values():
-            var.set(value)
+            var.set(False)
+        self._selection_changed()
+
+    def _selection_changed(self) -> None:
+        self._ack.set(False)
         self._refresh_selection()
 
     def _refresh_selection(self) -> None:
@@ -222,8 +228,7 @@ class GroupActionsPanel:
         bar = ttk.Frame(box)
         bar.pack(fill="x")
         ttk.Label(bar, text=f"勾选接收群（候选 {len(preview['groups'])} 个；默认一个都不选）").pack(side="left")
-        ttk.Button(bar, text="全不选", command=lambda: self._check_all(False)).pack(side="right")
-        ttk.Button(bar, text="全选", command=lambda: self._check_all(True)).pack(side="right", padx=4)
+        ttk.Button(bar, text="全不选", command=self._clear_selection).pack(side="right")
 
         holder = ttk.Frame(box)
         holder.pack(fill="both", expand=True, pady=(4, 2))
@@ -246,7 +251,7 @@ class GroupActionsPanel:
             gid, name = str(group["group_id"]), str(group["group_name"])
             var = tk.BooleanVar(value=gid in saved)
             check = ttk.Checkbutton(inner, text=f"{name}（{gid}）", variable=var,
-                                    command=self._refresh_selection)
+                                    command=self._selection_changed)
             check.pack(anchor="w", padx=4)
             check.bind("<MouseWheel>", wheel)
             self._group_vars[gid] = var
@@ -319,7 +324,6 @@ class GroupActionsPanel:
             self.window = None
             self.page.rt_bottom.select(self.tab)
             if broadcast:
-                self._remember_broadcast_groups(chosen)
                 self.request("confirm", {"token": preview["token"], "confirmed": True, "groups": chosen})
             else:
                 self.request("confirm", {"token": preview["token"], "confirmed": True})

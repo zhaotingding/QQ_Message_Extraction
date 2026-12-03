@@ -319,22 +319,16 @@ export function mount(container, app) {
   const [imageEnabled, imageToggle] = check('评分达阈值后，等待 15 分钟自动分析');
   const imageInputs = Object.fromEntries(imageFields.map(([key]) => [key, make('input', { type: 'number', step: key === 'daily_budget_cny' ? 'any' : '1' })]));
   const imageStatus = explain('启动接收服务后显示图片队列状态。');
-  let readingHealth = false;
-  async function readHealth() {
-    if (disposed || readingHealth || container.hidden || !['images','reports'].includes(category)) return;
-    readingHealth = true;
-    try {
-      const { health, serviceRunning } = await app.call('status.read');
-      if (!disposed) {
-        imageStatus.textContent = health.image_analysis?.message || (serviceRunning ? '图片队列状态暂不可用。' : '启动接收服务后显示图片队列状态。');
-        if (!busy && health.prompt_evolution) showPrompt(health.prompt_evolution);
-      }
-    } catch (error) {
-      if (!disposed) imageStatus.textContent = `读取图片队列失败：${error.message}`;
-    } finally {
-      readingHealth = false;
+  app.settingsHealth = (state, error) => {
+    if (disposed || document.hidden || container.hidden || !['images','reports'].includes(category)) return;
+    if (error) {
+      imageStatus.textContent = '读取图片队列失败：' + error.message;
+      return;
     }
-  }
+    const { health, serviceRunning } = state;
+    imageStatus.textContent = health.image_analysis?.message || (serviceRunning ? '图片队列状态暂不可用。' : '启动接收服务后显示图片队列状态。');
+    if (!busy && health.prompt_evolution) showPrompt(health.prompt_evolution);
+  };
   const image = section('图片分析规则',
     field('图片分析配置', imageProfile), imageToggle,
     make('div', { className: 'settings-grid' }, ...imageFields.map(([key, label]) => field(label, imageInputs[key]))),
@@ -517,7 +511,6 @@ export function mount(container, app) {
     content.scrollTop = 0;
     actions.hidden = !['reports','connection','reception'].includes(category);
     if (view && category === 'reception') void loadGroupChoices();
-    if (view) void readHealth();
   }
   const noMatches = explain('没有匹配的设置');
   noMatches.hidden = true;
@@ -534,8 +527,7 @@ export function mount(container, app) {
   page.replaceChildren(rail, content);
   showCategory(category);
   void perform(load, { loading: true });
-  const healthTimer = setInterval(readHealth, 3000);
-  return () => { disposed = true; clearInterval(healthTimer); };
+  return () => { disposed = true; delete app.settingsHealth; };
 }
 
 function editRules(view, app, notify) {

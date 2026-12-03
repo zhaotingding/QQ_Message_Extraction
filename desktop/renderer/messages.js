@@ -314,7 +314,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   const tabButtons = new Map();
   for (const [id, name] of Object.entries(names)) {
     const view = node('section', null, `msgx-message-view msgx-view-${id}`);
-    panel.append(view);
+    if (!listOnly || id === 'list') panel.append(view);
     views.set(id, view);
     if (id === 'list') continue; // 主页显示实时列表；此处仅在定位同群上下文时进入列表。
     const icons = { list: 'messages', activity: 'usage', related: 'person', keywords: 'tag', broadcast: 'send' };
@@ -493,7 +493,11 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     return cell;
   }
 
+  let renderedMessages;
   function renderMessages() {
+    const signature = JSON.stringify([rows, highlight, selectedId]);
+    if (signature === renderedMessages) return;
+    renderedMessages = signature;
     fill(messageGrid, rows.map(row => ({
       id: row.id,
       className: [
@@ -1129,11 +1133,13 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   void refresh().then(() => {
     if (!disposed && saved.contextId) return locate(saved.contextId, saved.selectedId);
   });
-  const timer = setInterval(() => {
+  const poll = () => {
     if (auto.input.checked && (liveAvailable || app.receiverRunning?.()) && !contextId && !pageCursors.length && !document.hidden) {
       refresh();
     }
-  }, 3000);
+  };
+  document.addEventListener('visibilitychange', poll);
+  const timer = setInterval(poll, 3000);
   return () => {
     app.state[stateKey] = {
       activeView, contextId, selectedId, ascending, keywordOffset,
@@ -1143,6 +1149,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     };
     disposed = true;
     clearInterval(timer);
+    document.removeEventListener('visibilitychange', poll);
     clearTimeout(jobTimer);
     app.setInspector?.(null);
     page.remove();

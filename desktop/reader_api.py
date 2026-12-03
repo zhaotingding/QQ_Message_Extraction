@@ -11,7 +11,7 @@ from pathlib import Path
 from msgx import newspaper, prefs, summary_review, tts
 from msgx.config import abs_path
 from msgx.summarize import BEIJING, summary_chars
-from msgx.ui.common import open_path
+from msgx.runtime_paths import open_path
 
 
 KINDS = {"daily": "日报", "weekly": "周报", "monthly": "月报"}

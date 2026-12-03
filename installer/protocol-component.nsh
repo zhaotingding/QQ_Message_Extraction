@@ -2,6 +2,13 @@
 Var MsgxWantProtocol
 Var MsgxProtocolBox
 Var MsgxProtocolStage
+!macro MsgxInstallError MESSAGE
+  ${If} ${isUpdated}
+    MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}"
+  ${Else}
+    MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}" /SD IDOK
+  ${EndIf}
+!macroend
 !macro MsgxRuntimeFile NAME
   File /oname=$MsgxProtocolStage\${NAME} "${PROTOCOL_SUPPORT}\${NAME}"
 !macroend
@@ -93,7 +100,7 @@ Function MsgxPrepareProtocol
   Quit
   failed:
   Call MsgxCleanupStage
-  MessageBox MB_ICONSTOP "QQ 组件准备失败，请检查网络、磁盘空间及组件校验，再重试安装。" /SD IDOK
+  !insertmacro MsgxInstallError "QQ 组件准备失败，请检查网络、磁盘空间及组件校验，再重试安装。"
   SetErrorLevel 2
   Quit
   done:

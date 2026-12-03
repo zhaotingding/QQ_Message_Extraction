@@ -1,6 +1,6 @@
 ﻿# 使用临时空文件和注册表替身，绝不调用真实卸载器。
 $ErrorActionPreference = 'Stop'
-$scratch = Join-Path ([IO.Path]::GetTempPath()) ('msgx-uninstall-' + [guid]::NewGuid())
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ('msgx uninstall-' + [guid]::NewGuid())
 New-Item -ItemType Directory -Path $scratch | Out-Null
 $product = '消息萃取（更新验收）'
 $global:MsgxUninstallTestEntry = [pscustomobject]@{
@@ -15,11 +15,13 @@ $global:MsgxUninstallTestLaunches = 0
 $global:MsgxUninstallTestRunning = $false
 function Get-ChildItem { [pscustomobject]@{ PSPath = 'fixture' } }
 function Get-ItemProperty { $global:MsgxUninstallTestEntry }
-function Get-Process { if ($global:MsgxUninstallTestRunning) { [pscustomobject]@{ Id = 123 } } }
+function Get-Process { if ($global:MsgxUninstallTestRunning) { [pscustomobject]@{ ProcessName = 'node'; Path = (Join-Path $scratch 'NapCat\node.exe') } } }
 function Start-Process {
     param($FilePath, $ArgumentList, $WindowStyle, [switch]$Wait, [switch]$PassThru)
-    if ($FilePath -ne (Join-Path $scratch 'Uninstall msgx-update-test.exe') -or
-        ($ArgumentList -join ' ') -ne '/S /currentuser') { throw '调用了错误的卸载器或参数' }
+    if ([IO.Path]::GetDirectoryName($FilePath) -ne [IO.Path]::GetTempPath().TrimEnd('\') -or
+        -not (Test-Path -LiteralPath $FilePath -PathType Leaf) -or -not $Wait -or -not $PassThru -or
+        $ArgumentList -ne "/S /currentuser _?=$scratch") { throw '调用了错误的临时卸载器或参数' }
+    $global:MsgxTemporaryUninstaller = $FilePath
     $global:MsgxUninstallTestLaunches++
     [pscustomobject]@{ ExitCode = 0 }
 }
@@ -43,6 +45,7 @@ try {
     Expect-Rejection { & $target -TestBuild -Confirm:$false }
     $global:MsgxUninstallTestRunning = $false
     & $target -TestBuild -Confirm:$false
+    if (Test-Path -LiteralPath $global:MsgxTemporaryUninstaller) { throw '临时卸载器未清理' }
     if ($global:MsgxUninstallTestLaunches -ne 1) { throw '合法目标未调用一次' }
     '卸载入口：预览、产品隔离、路径和参数校验、同名进程保护及合法调用通过。'
 } finally {

@@ -466,7 +466,7 @@ def main(argv=None):
         ident = request["id"]
         try:
             if busy:
-                raise RuntimeError("桌面后台还有请求未完成，稍后可重新安装更新。")
+                raise RuntimeError("桌面后台还有请求未完成，请稍后重试。")
             value = ctx.dispatch(request["action"], request["payload"])
             response = {"id": ident, "ok": True, "value": value}
             line = json.dumps(response, ensure_ascii=False)
@@ -479,7 +479,10 @@ def main(argv=None):
         return response["ok"]
 
     # 图片识别、重启等耗时请求不阻塞读取状态和浏览本地历史。
-    pool = ThreadPoolExecutor(max_workers=8)
+    fast_pool = ThreadPoolExecutor(max_workers=8)
+    slow_pool = ThreadPoolExecutor(max_workers=3)
+    slow_actions = {"messages.vision", "status.billing", "status.restart", "status.relogin",
+                    "reader.topicUpdate", "settings.prompt.update"}
     tasks = set()
     try:
         for line in sys.stdin:
@@ -488,16 +491,18 @@ def main(argv=None):
             if request["action"] == "desktop.close":
                 for_update = request["payload"].get("forUpdate", False)
                 # 常规轮询通常很快结束。短暂等待，仍忙时保留后台与窗口供稍后重试。
-                busy = for_update and bool(wait(tasks, timeout=2).not_done)
+                busy = bool(wait(tasks, timeout=2).not_done)
                 closed = reply(request, busy=busy)
-                if closed or not for_update:
+                if closed:
                     break
             else:
+                pool = slow_pool if request["action"] in slow_actions else fast_pool
                 tasks.add(pool.submit(reply, request))
     finally:
+        fast_pool.shutdown(wait=True, cancel_futures=True)
+        slow_pool.shutdown(wait=True, cancel_futures=True)
         if not ctx.closing:
             ctx.close()
-        pool.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":

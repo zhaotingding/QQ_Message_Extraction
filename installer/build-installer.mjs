@@ -54,7 +54,9 @@ if (!preview) {
   signing.readPublicKey(fs.readFileSync(publicFile, 'utf8'))
 }
 const backend = path.join(installer, 'dist', 'backend', 'msgx-backend')
-if (!fs.existsSync(path.join(backend, 'msgx-backend.exe'))) {
+const backendVersion = path.join(path.dirname(backend), 'version.txt')
+if (!fs.existsSync(path.join(backend, 'msgx-backend.exe')) || !fs.existsSync(backendVersion)
+    || fs.readFileSync(backendVersion, 'utf8').trim() !== version) {
   throw new Error('请先在仓库根目录用项目 Conda 环境运行 python -s installer/build_backend.py。')
 }
 const output = path.join(installer, 'dist', test ? 'test' : 'release', preview ? appVersion + '-project-local' : appVersion)
@@ -82,6 +84,13 @@ const config = {
     { from: path.join(root, 'tools', 'napcat-lifetime.cjs'), to: 'tools/napcat-lifetime.cjs' },
   ],
   publish: preview ? null : publish,
+  afterPack: ({ appOutDir, packager }) => {
+    const name = packager.config.executableName
+    const source = path.join(appOutDir, 'electron_wer.dll')
+    const target = path.join(appOutDir, name + '_wer.dll')
+    if (fs.existsSync(source)) fs.renameSync(source, target)
+    if (!fs.existsSync(target)) throw new Error('缺少与桌面程序同名的 WER 组件。')
+  },
   npmRebuild: false,
   win: { icon },
   nsis: {

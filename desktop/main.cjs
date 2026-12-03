@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, protocol, session } = require('electron')
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, net, protocol, session } = require('electron')
 const { spawn } = require('node:child_process')
 const { createInterface } = require('node:readline')
 const { pathToFileURL } = require('node:url')
@@ -41,6 +41,16 @@ let child
 let serial = 0
 let stderr = ''
 let closing = false
+let closeAttempt = 0
+let closeTimer
+function armCloseTimeout() {
+  clearTimeout(closeTimer)
+  closeTimer = setTimeout(() => {
+    closing = false
+    updates.cancelRestart('界面未响应关闭请求。当前任务和窗口已保留。')
+    dialog.showMessageBox(window, { type: 'warning', message: '关闭请求超时。当前任务和窗口已保留，可稍后再试。' })
+  }, 10000)
+}
 let shutdown = false
 let updates
 const pending = new Map()
@@ -98,7 +108,11 @@ function startBackend() {
   child.on('error', fail)
   child.on('close', code => fail(new Error(stderr.trim() || '桌面服务退出（' + code + '）。')))
   createInterface({ input: child.stdout }).on('line', line => {
-    const response = JSON.parse(line)
+    let response
+    try { response = JSON.parse(line) } catch {
+      fail(new Error('桌面服务返回了无法读取的响应，请重试当前操作。'))
+      return
+    }
     const request = pending.get(response.id)
     if (!request) return
     pending.delete(response.id)
@@ -142,6 +156,7 @@ async function desktopCall(event, action, payload) {
     return
   }
   if (action === 'desktop.windowTheme') {
+    nativeTheme.themeSource = payload.theme === 'light' ? 'light' : 'dark'
     window.setTitleBarOverlay(titleBar(payload.theme))
     return
   }
@@ -170,6 +185,14 @@ async function desktopCall(event, action, payload) {
     const selected = result.canceled ? null : result.filePath || result.filePaths[0]
     picked.set(action + ':' + payload.kind, selected)
     return selected
+  }
+  if (['desktop.closePrompt', 'desktop.finishClose', 'desktop.cancelClose'].includes(action)) {
+    if (!closing || payload.attempt !== closeAttempt) return false
+    clearTimeout(closeTimer)
+    if (action === 'desktop.closePrompt') {
+      if (!payload.waiting) armCloseTimeout()
+      return true
+    }
   }
   if (action === 'desktop.finishClose') {
     if (!closing || shutdown) return
@@ -215,7 +238,7 @@ async function desktopCall(event, action, payload) {
   }
   if (action === 'desktop.cancelClose') {
     closing = false
-    updates.cancelRestart()
+    updates.cancelRestart(payload.error ? String(payload.error) : undefined)
     return
   }
   if (!/^(messages|status|settings|reader|usage)\.[a-zA-Z][\w.-]*$/.test(action)
@@ -277,6 +300,7 @@ if (!app.requestSingleInstanceLock()) {
     startBackend()
     const state = await backend('desktop.bootstrap')
     profile?.saveSelection()
+    nativeTheme.themeSource = state.theme === 'light' ? 'light' : 'dark'
     window = new BrowserWindow({
       title: app.getName(), width: 1350, height: 860, minWidth: 820, minHeight: 590,
       icon: state.iconPath || path.join(programRoot, 'assets', 'app-icon.ico'),
@@ -324,7 +348,8 @@ if (!app.requestSingleInstanceLock()) {
       event.preventDefault()
       if (closing) return
       closing = true
-      window.webContents.send('msgx:close', { forUpdate: updates.status().phase === 'restarting' })
+      armCloseTimeout()
+      window.webContents.send('msgx:close', { attempt: ++closeAttempt, forUpdate: updates.status().phase === 'restarting' })
     })
     window.once('ready-to-show', () => window.show())
     await window.loadURL(entry)
