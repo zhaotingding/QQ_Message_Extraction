@@ -74,6 +74,28 @@ trap 'rmdir -- "$lock"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# 构建使用当前检出的文件；补签只操作已经生成的附件。
+if [[ $mode != --sign-only ]]; then
+    tracked=$(git status --porcelain --untracked-files=no) || fail '无法读取工作区状态。'
+    [[ -z $tracked ]] || fail '请先提交已跟踪文件的修改，再构建正式包。'
+    "${run[@]}" python -s - "$version" <<'PY'
+import re
+import subprocess
+import sys
+from pathlib import Path
+from packaging.version import Version
+
+stable = re.compile(r"v?\d+\.\d+\.\d+")
+target = Version(sys.argv[1])
+tags = subprocess.check_output(["git", "tag", "--list"], text=True).splitlines()
+root = Path("installer/dist/release")
+built = [d.name for d in root.glob("*") if d.is_dir()]
+known = [Version(name.removeprefix("v")) for name in tags + built if stable.fullmatch(name)]
+if known and target <= max(known):
+    raise SystemExit(f"源码版本须高于已有稳定标签及正式构建目录 {max(known)}。已有成品仅补签请使用 --sign-only。")
+PY
+fi
+
 if [[ $mode != --sign-only && -e $out/latest.yml.sig ]]; then
     fail "v$version 已有签名清单，原成品保存在 $(cygpath -am "$out")。"
 fi
@@ -113,7 +135,27 @@ JS
         export ELECTRON_BUILDER_CACHE="$(cygpath -am .ui/installer-build/cache)"
     fi
     printf '构建 Windows 安装包…\n'
-    "${run[@]}" "$node_win" installer/build-installer.mjs "${args[@]}"
+    if "${run[@]}" "$node_win" installer/build-installer.mjs "${args[@]}"; then
+        :
+    else
+        rc=$?
+        # 本轮新建的半成品留作排错；无清单时隔离目录，修正后可直接重跑。
+        if [[ -d $out && ! -e $out/latest.yml ]]; then
+            partial="$out-incomplete-$(date +%Y%m%d-%H%M%S)-$$"
+            "${run[@]}" python -s - "$out" "$partial" <<'PY'
+import sys
+from pathlib import Path
+
+base = Path("installer/dist/release").resolve()
+source, dest = (Path(arg) for arg in sys.argv[1:])
+if any(p.is_symlink() or p.resolve().parent != base for p in (source, dest)) or dest.exists():
+    raise SystemExit("无法确认未完成构建的归档目录，请检查本轮输出。")
+source.rename(dest)
+PY
+            printf '本轮未完成的构建保存在 %s\n' "$(cygpath -am "$partial")" >&2
+        fi
+        exit "$rc"
+    fi
 fi
 
 # 用更新器的解析规则取得实际包名，防止只签名时误用其他版本的清单。
