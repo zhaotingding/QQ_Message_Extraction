@@ -24,7 +24,7 @@ class LoginTests(unittest.TestCase):
                 "/QQLogin/RefreshQRcode": {"qrcodeurl": "private-login-url"},
             }[path]
             with patch.object(napcat, "_WebUI", return_value=client), \
-                    patch.object(napcat, "restart") as restart, patch.object(napcat, "launch") as launch:
+                    patch.object(napcat, "_shell_execute_runas") as restart, patch.object(napcat, "launch") as launch:
                 result = napcat.refresh_login_qrcode({"napcat": {"dir": "mock"}})
             calls = [c.args[0] for c in client.call.call_args_list]
             self.assertEqual("/QQLogin/RefreshQRcode" in calls, refresh)
@@ -49,7 +49,7 @@ class LoginTests(unittest.TestCase):
                     "/QQLogin/RestartNapCat": None,
                 }[path]
                 with patch.object(napcat, "_WebUI", return_value=client), \
-                        patch.object(napcat, "restart") as force, patch.object(napcat, "launch") as launch:
+                        patch.object(napcat, "_shell_execute_runas") as force, patch.object(napcat, "launch") as launch:
                     result = napcat.recover_worker({"napcat": {"dir": "mock"}}, "123")
                 self.assertEqual(result["ok"], expected)
                 calls = [c.args[0] for c in client.call.call_args_list]

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from . import security
 from .image_policy import ANALYSIS_DELAY_SECONDS, is_sticker, screen_image, validate_analysis, rules_version
+from . import api_settings
 from .llm import LLM
 
 
@@ -37,11 +38,12 @@ class ImageAnalysis:
 
     async def process(self) -> int:
         options, _ = self.options()
+        account = str(self.media.cfg.get("napcat", {}).get("account") or "").strip()
         version = rules_version(options["keyword_rules"])
         count = 0
         for source in self.store.screening_images(5, options["history_days"], version=version):
             row = dict(source)
-            context = self.store.image_context(row["message_row"], options["context_messages"])
+            context = self.store.image_context(row["message_row"], options["context_messages"], account=account)
             try:
                 decision = await asyncio.to_thread(local_decision, Path(row["media_path"]), row, context, options["keyword_rules"])
             except (OSError, ValueError):
@@ -63,7 +65,6 @@ class ImageAnalysis:
         if reason:
             self.status = {"state": "limited", "message": reason + "，已暂停自动上传", **usage}
             return count
-        account = str(self.media.cfg.get("napcat", {}).get("account", ""))
         watch = {str(value) for value in self.media.cfg.get("watch", {}).get("groups", [])}
         rows = self.store.auto_image_candidates(options, account, watch)
         if not rows:
@@ -97,6 +98,13 @@ class ImageAnalysis:
             self.store.set_image_include(row["id"], True)
             self.store.finish_auto_image(row["id"], "cached")
             return count + 1
+        if isinstance(llm, LLM):
+            try:
+                api_settings.check_service_tier(llm.llm["base_url"], llm.llm.get("vision_model", llm.llm["model"]),
+                                                llm.cfg.get("api", {}).get("service_tier", "default"))
+            except api_settings.UnsupportedServiceTier as exc:
+                self.status = {"state": "unconfigured", "message": str(exc)}
+                return count
         if not self.store.claim_auto_image(row["id"]):
             return count
         self.media._vision_running.add(row["id"])

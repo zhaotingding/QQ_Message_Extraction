@@ -158,7 +158,7 @@ class AccountTests(unittest.TestCase):
         }[path]
         with patch.object(napcat, '_WebUI', return_value=client), \
                 patch.object(napcat, 'preflight', return_value={'ok': False}), \
-                patch.object(napcat, 'restart') as force:
+                patch.object(napcat, '_shell_execute_runas') as force:
             result = napcat.restart_target({'napcat':{'dir':'mock','account':'222'}})
         self.assertFalse(result['ok'])
         self.assertFalse(any('RestartNapCat' in c.args[0] for c in client.call.call_args_list))

@@ -44,6 +44,8 @@ async def _inject(request: web.Request) -> web.Response:
 
     body 可以是单个 OneBot 事件对象，也可以是事件数组。
     """
+    if not _local_authorized(request):
+        return web.json_response({"ok": False, "error": "需要已授权的本机 JSON 请求"}, status=403)
     pipe = request.app["pipe"]
     try:
         payload = await request.json()
@@ -247,12 +249,13 @@ async def _read_store(source: Store, query):
     return await asyncio.to_thread(read)
 
 
-def _local_edit_allowed(request: web.Request) -> bool:
-    return request.content_type == "application/json" and not request.headers.get("Origin")
+def _local_authorized(request: web.Request, *, require_json: bool = True) -> bool:
+    return (request.remote in ("127.0.0.1", "::1") and "Origin" not in request.headers
+            and (not require_json or request.content_type == "application/json") and _auth_ok(request))
 
 
 async def _message_vision(request: web.Request) -> web.Response:
-    if not _local_edit_allowed(request):
+    if not _local_authorized(request):
         return web.json_response({"ok": False, "error": "仅接受本地程序的 JSON 请求"}, status=403)
     try:
         result = await request.app["pipe"].media.manual_vision(int(request.match_info["image_id"]))
@@ -264,7 +267,7 @@ async def _message_vision(request: web.Request) -> web.Response:
 
 
 async def _message_summary_include(request: web.Request) -> web.Response:
-    if not _local_edit_allowed(request):
+    if not _local_authorized(request):
         return web.json_response({"ok": False, "error": "仅接受本地程序的 JSON 请求"}, status=403)
     try:
         include = (await request.json())["include"]
@@ -280,6 +283,8 @@ async def _message_summary_include(request: web.Request) -> web.Response:
 
 async def _billing(request: web.Request) -> web.Response:
     """真实账单：官方余额 + 平台逐日消费（有 token 时）。"""
+    if not _local_authorized(request, require_json=False):
+        return web.json_response({"ok": False, "error": "需要已授权的本机操作"}, status=403)
     pipe = request.app["pipe"]
     try:
         data = await pipe.billing_snapshot(refresh=True)
@@ -306,6 +311,8 @@ async def _groups_refresh(request: web.Request) -> web.Response:
     这就是「只关注目前已登录账号的群」。**默认不删**：自动路径不能有副作用，
     删数据必须由用户显式点一下。
     """
+    if not _local_authorized(request, require_json=False):
+        return web.json_response({"ok": False, "error": "需要已授权的本机操作"}, status=403)
     pipe = request.app["pipe"]
     prune = str(request.query.get("prune", "")).lower() in ("1", "true", "yes")
     try:
@@ -316,7 +323,7 @@ async def _groups_refresh(request: web.Request) -> web.Response:
 
 
 async def _topic_update(request: web.Request) -> web.Response:
-    if request.remote not in ("127.0.0.1", "::1") or not _local_edit_allowed(request) or not _auth_ok(request):
+    if not _local_authorized(request):
         return web.json_response({"ok": False, "error": "仅允许本机授权 JSON 操作"}, status=403)
     try:
         body = await request.json()
@@ -334,7 +341,7 @@ async def _prompt_status(request: web.Request) -> web.Response:
 
 
 async def _group_operation(request: web.Request) -> web.Response:
-    if request.remote not in ("127.0.0.1", "::1") or not _local_edit_allowed(request) or not _auth_ok(request):
+    if not _local_authorized(request):
         return web.json_response({"ok": False, "error": "仅允许本机授权 JSON 操作"}, status=403)
     try:
         body = await request.json()
@@ -366,7 +373,7 @@ async def _group_operation_status(request: web.Request) -> web.Response:
 
 
 async def _prompt_action(request: web.Request) -> web.Response:
-    if request.remote not in ("127.0.0.1", "::1") or not _local_edit_allowed(request) or not _auth_ok(request):
+    if not _local_authorized(request):
         return web.json_response({"ok": False, "error": "仅允许本机授权 JSON 操作"}, status=403)
     try:
         body = await request.json()

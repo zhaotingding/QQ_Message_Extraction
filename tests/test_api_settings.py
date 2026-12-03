@@ -185,6 +185,17 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         cost = (600 * .1 + 400 * .01 + 100 * .5) / 1000000 * 7
         self.assertAlmostEqual(self.store.cost_totals()["cost_cny"], cost)
 
+    async def test_auto_tier_uses_requested_rate(self):
+        value = self.response()
+        value["service_tier"] = "auto"
+        session = Mock()
+        session.post.return_value = Response(value)
+        with patch.object(self.llm, "session", AsyncMock(return_value=session)):
+            await self.llm.chat("x", "y", require_complete=True)
+        row = self.store.api_usage_details()["items"][0]
+        self.assertEqual(row["service_tier"], "auto")
+        self.assertGreater(row["cost_cny"], 0)
+
     async def test_tier_currency_and_utc_accounting_preserve_history(self):
         from datetime import datetime, timezone
         from contextlib import closing

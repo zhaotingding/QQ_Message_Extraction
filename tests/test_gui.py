@@ -711,7 +711,7 @@ with tempfile.TemporaryDirectory(dir=TEST_ROOT) as _tmp:
     _Img.new("RGB", (20, 20), "white").save(_qr)
     _old = time.time() - 30
     os.utime(_qr, (_old, _old))
-    app.cfg["napcat"] = {"restart_script": "tools/重启协议端.bat"}  # 没有 dir，靠自动发现
+    app.cfg["napcat"] = {}  # 没有 dir，靠自动发现
 
     def _fake_restart(cfg):
         # 新码在提权调用返回前写出，监视线程开始时文件已经存在。

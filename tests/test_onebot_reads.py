@@ -8,17 +8,31 @@ import tempfile
 import threading
 import unittest
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from msgx.config import DEFAULTS
-from msgx.onebot import _read_store
+from msgx.onebot import _local_authorized, _read_store
 from msgx.pipeline import Pipeline
 from msgx.store import Store
 from msgx import yaml_config
 
 
 class ReadOwnershipTests(unittest.IsolatedAsyncioTestCase):
+    def test_desktop_access_policy(self):
+        def allowed(remote, headers, content_type, body=True):
+            req = SimpleNamespace(remote=remote, headers=headers, content_type=content_type, query={},
+                                  app={"cfg":{"onebot":{"access_token":"fixture"}}})
+            return _local_authorized(req, require_json=body)
+        auth = {"Authorization":"Bearer fixture"}
+        self.assertTrue(allowed("127.0.0.1", auth, "application/json"))
+        self.assertTrue(allowed("::1", auth, "", False))
+        self.assertFalse(allowed("192.0.2.1", auth, "application/json"))
+        self.assertFalse(allowed("127.0.0.1", {}, "application/json"))
+        self.assertFalse(allowed("127.0.0.1", {**auth,"Origin":"null"}, "", False))
+        self.assertFalse(allowed("127.0.0.1", auth, "text/plain"))
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

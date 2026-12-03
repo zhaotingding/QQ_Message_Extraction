@@ -57,8 +57,6 @@ class UsageStore:
                         usage: dict | None, cost_cny: float | None, status: str, provider: str = "",
                         cost_usd: float | None = None, service_tier: str = "",
                         request_id: str = "", pricing: dict | None = None, summary_key: tuple | None = None) -> None:
-        if summary_key and self.summary_request(summary_key)["accounted"]:
-            return
         ids = list(dict.fromkeys(source_ids))
         source_type = ("汇总报告" if purpose in ("日报合并", "摘要合并", "摘要成稿", "提示词更新", "主题报") else "系统检查") if not ids else "多条消息汇总"
         if len(ids) == 1:
@@ -69,20 +67,25 @@ class UsageStore:
         outgoing = int(usage.get("completion_tokens", 0)) if usage is not None else None
         hit = int(usage.get("prompt_cache_hit_tokens", 0)) if usage is not None else None
         written = int(usage["prompt_cache_write_tokens"]) if usage is not None and usage.get("prompt_cache_write_tokens") is not None else None
-        self.conn.execute(
-            "INSERT INTO api_calls(ts,purpose,source_ids,source_type,model,in_tokens,out_tokens,cache_hit_tokens,cost_cny,status,provider,cost_usd,service_tier,request_id,pricing,cache_write_tokens)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (ts, purpose, json.dumps(ids), source_type, model, incoming, outgoing, hit, cost_cny, status, provider,
-             cost_usd, service_tier, request_id, json.dumps(pricing, ensure_ascii=False) if pricing else "", written),
-        )
-        if summary_key:
-            # 同一事务提交费用和记账标记，恢复时不会重复累计同一后台响应。
-            self.conn.execute("UPDATE summary_requests SET accounted=1 WHERE kind=? AND start_date=? AND end_date=?", summary_key)
-        if usage is not None:
-            self.add_usage(datetime.fromtimestamp(ts, BEIJING).date().isoformat(), incoming, outgoing,
-                           cost_cny or 0.0, hit, max(0, incoming - hit))
-        else:
-            self.conn.commit()  # 无返回用量时保留未知值，不把失败伪装成免费
+        with self.conn:
+            if summary_key:
+                # 先取得写锁并认领本次响应，账单与每日累计一同提交或回滚。
+                claimed = self.conn.execute("UPDATE summary_requests SET accounted=1 WHERE kind=? AND start_date=?"
+                                            " AND end_date=? AND accounted=0", summary_key)
+                if not claimed.rowcount:
+                    existing = self.conn.execute("SELECT 1 FROM summary_requests WHERE kind=? AND start_date=? AND end_date=?", summary_key)
+                    if existing.fetchone() or (request_id and self.conn.execute(
+                            "SELECT 1 FROM api_calls WHERE request_id=? LIMIT 1", (request_id,)).fetchone()):
+                        return
+            self.conn.execute(
+                "INSERT INTO api_calls(ts,purpose,source_ids,source_type,model,in_tokens,out_tokens,cache_hit_tokens,cost_cny,status,provider,cost_usd,service_tier,request_id,pricing,cache_write_tokens)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (ts, purpose, json.dumps(ids), source_type, model, incoming, outgoing, hit, cost_cny, status, provider,
+                 cost_usd, service_tier, request_id, json.dumps(pricing, ensure_ascii=False) if pricing else "", written),
+            )
+            if usage is not None:
+                self._write_usage(datetime.fromtimestamp(ts, BEIJING).date().isoformat(), incoming, outgoing,
+                                  cost_cny or 0.0, hit, max(0, incoming - hit))
 
     def api_usage_details(self, limit: int = 500, *, active_only: bool = False) -> dict:
         beijing = BEIJING
@@ -149,6 +152,10 @@ class UsageStore:
         cache_hit_tokens: int = 0,
         cache_miss_tokens: int = 0,
     ) -> None:
+        with self.conn:
+            self._write_usage(day, in_tokens, out_tokens, cost_cny, cache_hit_tokens, cache_miss_tokens)
+
+    def _write_usage(self, day, in_tokens, out_tokens, cost_cny, cache_hit_tokens, cache_miss_tokens):
         self.conn.execute(
             "INSERT INTO usage(day, calls, in_tokens, out_tokens, cost_cny,"
             " cache_hit_tokens, cache_miss_tokens) VALUES(?,1,?,?,?,?,?)"
@@ -160,7 +167,6 @@ class UsageStore:
             " cache_miss_tokens=cache_miss_tokens+excluded.cache_miss_tokens",
             (day, in_tokens, out_tokens, cost_cny, cache_hit_tokens, cache_miss_tokens),
         )
-        self.conn.commit()
 
     def daily_cost_cny(self, day: str) -> float:
         row = self.conn.execute("SELECT cost_cny FROM usage WHERE day=?", (day,)).fetchone()

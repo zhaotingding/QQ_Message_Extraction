@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -158,8 +159,10 @@ class MessageStore:
         deleted = [i for i in stale if i not in with_msg]
         protected = [i for i in stale if i in with_msg]
         if deleted:
-            self.conn.executemany("DELETE FROM groups WHERE id=?", [(i,) for i in deleted])
-            self.conn.commit()
+            with self.conn:
+                keys = [(group,) for group in deleted]
+                self.conn.executemany("DELETE FROM group_accounts WHERE group_id=?", keys)
+                self.conn.executemany("DELETE FROM groups WHERE id=?", keys)
         return deleted, protected
 
     def messages_since(self, since_ts: int) -> int:
@@ -219,64 +222,65 @@ class MessageStore:
 
     def insert_message(self, m: Msg, group_name: str = "", bot_uin: str = "", *, filtered: bool = False) -> int | None:
         """返回自增 id；重复消息返回 None。"""
-        if self.has_receipt(bot_uin, m.group_id, m.msg_id):
-            return None
-        # 同一群消息被不同账号接收时只保留一份正文，分别记录接收凭据。
-        # 不仅凭文本去重：必须消息 ID、时间、发送人、类型、内容均相同。
-        duplicate = self.conn.execute(
-            "SELECT id,raw,image_urls FROM messages WHERE group_id=? AND msg_id=? AND ts=? AND sender_id=?"
-            " AND msg_type=? AND text=? AND received_by<>?",
-            (m.group_id, m.msg_id, m.ts, m.sender_id, m.msg_type, m.text, bot_uin)).fetchall()
-        for row in duplicate:
-            try:
-                same_media = bool(m.raw.get("message")) and json.loads(row["raw"]).get("message") == m.raw.get("message")
-            except (ValueError, AttributeError):
-                same_media = False
-            same_filtered_image = filtered and bool(m.image_urls) and json.loads(row["image_urls"] or "[]") == m.image_urls
-            if (not m.image_urls and not m.file_names) or same_media or same_filtered_image:
-                self.conn.execute("INSERT INTO message_receipts VALUES(?,?,?,?)",
-                                  (bot_uin, m.group_id, m.msg_id, row["id"]))
-                self.upsert_group(m.group_id, group_name, bot_uin)
+        with self.conn:
+            if self.has_receipt(bot_uin, m.group_id, m.msg_id):
                 return None
-        cur = self.conn.execute(
-            "INSERT OR IGNORE INTO messages"
-            "(group_id, msg_id, sender_id, sender_name, ts, msg_type, text,"
-            " has_media, image_urls, media_state, at_me, at_all, reply_to, raw, received_by, include_vision,mentioned_ids)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                m.group_id,
-                m.msg_id,
-                m.sender_id,
-                m.sender_name,
-                m.ts,
-                m.msg_type,
-                m.text,
-                1 if m.image_urls or (not filtered and m.file_names) else 0,
-                json.dumps(m.image_urls, ensure_ascii=False),
-                "filtered" if filtered else "pending" if m.image_urls else "none",
-                1 if m.at_me else 0,
-                1 if m.at_all else 0,
-                m.reply_to,
-                "" if filtered else json.dumps(m.raw, ensure_ascii=False)[:20000],
-                bot_uin,
-                0,
-                json.dumps(sorted(set(message_links(m.raw)[0]) | ({bot_uin} if m.at_me and bot_uin else set()))),
-            ),
-        )
-        if cur.rowcount == 0:
-            return None
-        self.conn.execute("INSERT INTO message_receipts VALUES(?,?,?,?)",
-                          (bot_uin, m.group_id, m.msg_id, cur.lastrowid))
-        for index, url in enumerate(m.image_urls):
-            self.conn.execute("INSERT INTO message_images(message_row,image_index,image_url,include_vision) VALUES(?,?,?,0)",
-                              (cur.lastrowid, index, str(url)))
-        # 无条件注册群：群名可能暂时为空（待配置补全），但群必须出现在 groups 表里，
-        # 否则摘要调度遍历 group_names() 时看不到这个群。upsert_group 内部已保护空名不覆盖已有名字。
-        #
-        # bot_uin 是**最可靠的属主来源**：消息只可能来自当前登录的那个账号。
-        # 靠 get_group_list 判属主会受 API 抖动影响，而「收到了消息」是既成事实。
-        self.upsert_group(m.group_id, group_name, bot_uin)
-        return int(cur.lastrowid)
+            # 同一群消息被不同账号接收时只保留一份正文，分别记录接收凭据。
+            # 不仅凭文本去重：必须消息 ID、时间、发送人、类型、内容均相同。
+            duplicate = self.conn.execute(
+                "SELECT id,raw,image_urls FROM messages WHERE group_id=? AND msg_id=? AND ts=? AND sender_id=?"
+                " AND msg_type=? AND text=? AND received_by<>?",
+                (m.group_id, m.msg_id, m.ts, m.sender_id, m.msg_type, m.text, bot_uin)).fetchall()
+            for row in duplicate:
+                try:
+                    same_media = bool(m.raw.get("message")) and json.loads(row["raw"]).get("message") == m.raw.get("message")
+                except (ValueError, AttributeError):
+                    same_media = False
+                same_filtered_image = filtered and bool(m.image_urls) and json.loads(row["image_urls"] or "[]") == m.image_urls
+                if (not m.image_urls and not m.file_names) or same_media or same_filtered_image:
+                    self.conn.execute("INSERT INTO message_receipts VALUES(?,?,?,?)",
+                                      (bot_uin, m.group_id, m.msg_id, row["id"]))
+                    self._write_group(m.group_id, group_name, bot_uin)
+                    return None
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO messages"
+                "(group_id, msg_id, sender_id, sender_name, ts, msg_type, text,"
+                " has_media, image_urls, media_state, at_me, at_all, reply_to, raw, received_by, include_vision,mentioned_ids)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    m.group_id,
+                    m.msg_id,
+                    m.sender_id,
+                    m.sender_name,
+                    m.ts,
+                    m.msg_type,
+                    m.text,
+                    1 if m.image_urls or (not filtered and m.file_names) else 0,
+                    json.dumps(m.image_urls, ensure_ascii=False),
+                    "filtered" if filtered else "pending" if m.image_urls else "none",
+                    1 if m.at_me else 0,
+                    1 if m.at_all else 0,
+                    m.reply_to,
+                    "" if filtered else json.dumps(m.raw, ensure_ascii=False)[:20000],
+                    bot_uin,
+                    0,
+                    json.dumps(sorted(set(message_links(m.raw)[0]) | ({bot_uin} if m.at_me and bot_uin else set()))),
+                ),
+            )
+            if cur.rowcount == 0:
+                return None
+            self.conn.execute("INSERT INTO message_receipts VALUES(?,?,?,?)",
+                              (bot_uin, m.group_id, m.msg_id, cur.lastrowid))
+            for index, url in enumerate(m.image_urls):
+                self.conn.execute("INSERT INTO message_images(message_row,image_index,image_url,include_vision) VALUES(?,?,?,0)",
+                                  (cur.lastrowid, index, str(url)))
+            # 无条件注册群：群名可能暂时为空（待配置补全），但群必须出现在 groups 表里，
+            # 否则摘要调度遍历 group_names() 时看不到这个群。upsert_group 内部已保护空名不覆盖已有名字。
+            #
+            # bot_uin 是**最可靠的属主来源**：消息只可能来自当前登录的那个账号。
+            # 靠 get_group_list 判属主会受 API 抖动影响，而「收到了消息」是既成事实。
+            self._write_group(m.group_id, group_name, bot_uin)
+            return int(cur.lastrowid)
 
     def set_media_result(
         self,
@@ -668,21 +672,26 @@ class MessageStore:
         now = int(time.time())
         raw_cut = now - keep_days_raw * 86400
         media_cut = now - keep_days_media * 86400
-        paths = {r[0] for r in self.conn.execute(
-            "SELECT media_path FROM messages WHERE media_path<>'' AND ts<?", (max(raw_cut, media_cut),))}
-        paths.update(r[0] for r in self.conn.execute(
-            "SELECT i.media_path FROM message_images i JOIN messages m ON m.id=i.message_row"
-            " WHERE i.media_path<>'' AND m.ts<?", (max(raw_cut, media_cut),)))
-        c1 = self.conn.execute("DELETE FROM messages WHERE ts < ? AND media_state<>'pending'", (raw_cut,))
-        self.conn.execute("DELETE FROM message_images WHERE NOT EXISTS"
-                          " (SELECT 1 FROM messages WHERE messages.id=message_images.message_row)")
-        self.conn.execute("UPDATE messages SET media_path='' WHERE ts<?", (media_cut,))
-        self.conn.execute("UPDATE message_images SET media_path='' WHERE message_row IN"
-                          " (SELECT id FROM messages WHERE ts<?)", (media_cut,))
-        retained = {r[0] for r in self.conn.execute("SELECT media_path FROM messages WHERE media_path<>''")}
-        retained.update(r[0] for r in self.conn.execute(
-            "SELECT media_path FROM message_images WHERE media_path<>''"))
+        with self.conn:
+            paths = {r[0] for r in self.conn.execute(
+                "SELECT media_path FROM messages WHERE media_path<>'' AND ts<?", (max(raw_cut, media_cut),))}
+            paths.update(r[0] for r in self.conn.execute(
+                "SELECT i.media_path FROM message_images i JOIN messages m ON m.id=i.message_row"
+                " WHERE i.media_path<>'' AND m.ts<?", (max(raw_cut, media_cut),)))
+            c1 = self.conn.execute("DELETE FROM messages WHERE ts < ? AND media_state<>'pending'", (raw_cut,))
+            self.conn.execute("DELETE FROM message_images WHERE NOT EXISTS"
+                              " (SELECT 1 FROM messages WHERE messages.id=message_images.message_row)")
+            self.conn.execute("UPDATE messages SET media_path='' WHERE ts<?", (media_cut,))
+            self.conn.execute("UPDATE message_images SET media_path='' WHERE message_row IN"
+                              " (SELECT id FROM messages WHERE ts<?)", (media_cut,))
+            retained = {r[0] for r in self.conn.execute("SELECT media_path FROM messages WHERE media_path<>''")}
+            retained.update(r[0] for r in self.conn.execute(
+                "SELECT media_path FROM message_images WHERE media_path<>''"))
+        removed = 0
         for path in paths - retained:
-            Path(path).unlink(missing_ok=True)
-        self.conn.commit()
-        return {"messages_deleted": c1.rowcount, "media_files_deleted": len(paths - retained)}
+            try:
+                Path(path).unlink(missing_ok=True)
+                removed += 1
+            except OSError as exc:
+                logging.getLogger(__name__).warning("清理过期媒体失败 %s：%s", path, exc)
+        return {"messages_deleted": c1.rowcount, "media_files_deleted": removed}

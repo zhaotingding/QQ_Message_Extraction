@@ -190,6 +190,10 @@ class YamlTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), original)
         path.write_text("filters: [", encoding="utf-8")
         self.assertEqual(prefs.load(path), prefs.DEFAULTS)
+        with patch.dict(os.environ, {prefs.ENV_PREFS: str(path)}):
+            with self.assertRaisesRegex(ValueError, "本机偏好读取失败"):
+                prefs.load_from_env()
+            self.assertIsNone(prefs.load_from_env(strict=False))
         self.assertEqual(path.read_text(encoding="utf-8"), "filters: [")
 
     def test_launcher_icon_reads_yaml_preferences(self):

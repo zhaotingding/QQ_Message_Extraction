@@ -420,7 +420,7 @@ class StatusPage:
 
         def work() -> None:
             try:
-                body = request_json(port, "/billing", timeout=90)
+                body = request_json(port, "/billing", timeout=90, token=str(self.cfg["onebot"].get("access_token") or ""))
                 if not isinstance(body, dict):
                     raise ValueError("invalid billing response")
                 self.events.put(("billing_done", body))

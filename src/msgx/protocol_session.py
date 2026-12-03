@@ -264,7 +264,7 @@ class ProtocolSession:
             msg = parse_onebot_event(event, self_id, {self_id})
         except (TypeError, ValueError, AttributeError):
             return
-        if msg is None or self.store.has_receipt(self_id, msg.group_id, msg.msg_id):
+        if msg is None or msg.text.startswith("【链路自检】") or self.store.has_receipt(self_id, msg.group_id, msg.msg_id):
             return
         self.last_protocol_message = {"received_at": time.time(), "message_time": msg.ts, "self_id": self_id}
         if (self._receive_warning and self_id == self._receive_warning.get("account")

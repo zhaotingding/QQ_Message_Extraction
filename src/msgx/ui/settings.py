@@ -776,7 +776,8 @@ class SettingsPage:
             if running:
                 try:
                     fetched = request_json(port, "/groups/refresh", method="POST",
-                                           query={"prune": 1} if prune else None, timeout=20)
+                                           query={"prune": 1} if prune else None, timeout=20,
+                                           token=str(self.cfg["onebot"].get("access_token") or ""))
                 except Exception:
                     pass  # 完成时明确标注回退本地库，不能把清理未确认显示为成功。
             try:

@@ -764,7 +764,8 @@ class RealtimePage:
             port = int(self.cfg["onebot"]["http_port"])
             try:
                 result = request_json(port, f"/images/{row_id}/{action}", method="POST",
-                                      payload=payload, timeout=960 if action == "vision" else 120)
+                                      payload=payload, timeout=960 if action == "vision" else 120,
+                                      token=str(self.cfg["onebot"].get("access_token") or ""))
             except urllib.error.HTTPError as exc:
                 try:
                     result = json.loads(exc.read().decode("utf-8"))

@@ -74,9 +74,6 @@ DEFAULTS: dict = {
     #   qq_path      —— QQ.exe 路径。留空 = 从注册表 UninstallString 自动推导
     "napcat": {
         "start_script": "",
-        # v0.5.4：「重启协议端」按钮执行的脚本。它做的是「先把所有注入器与 QQ.exe
-        # 全退掉，再重新拉起」—— 这是「消息冻结」唯一可靠的动作。见 pipeline/napcat.py。
-        "restart_script": "",
         "dir": "",
         "log_file": "data/logs/napcat.log",
         "qq_path": "",
@@ -142,7 +139,7 @@ def config_path(path: str | Path | None = None, *, root: Path | None = None) -> 
     return PROGRAM_ROOT / "config.yaml"
 
 
-def load(path: str | Path | None = None, *, include_preferences: bool = True) -> dict:
+def load(path: str | Path | None = None, *, include_preferences: bool = True, strict_preferences: bool = True) -> dict:
     cfg_path = config_path(path)
     user: dict = {}
     if cfg_path.exists():
@@ -162,7 +159,7 @@ def load(path: str | Path | None = None, *, include_preferences: bool = True) ->
     # 这样界面改设置无需改写受 Git 管理的 config.yaml，多人协作不会冲突。
     from .prefs import apply_to_config, load_from_env
 
-    prefs = load_from_env() if include_preferences else None
+    prefs = load_from_env(strict=strict_preferences) if include_preferences else None
     if prefs:
         cfg = apply_to_config(cfg, prefs)
     if include_preferences:

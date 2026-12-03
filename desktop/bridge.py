@@ -57,13 +57,13 @@ class Desktop:
         self.login_since = 0.0
         self.reload_config()
 
-    def reload_config(self):
+    def reload_config(self, *, strict_preferences=False):
         # 主配置与偏好由现有 YAML 规则合并，项目路径不随前端改变。
         with self.prefs_lock:
             self.base_cfg = load(self.config_path, include_preferences=False)
             self.prefs = prefs.load(self.prefs_file)
             os.environ[prefs.ENV_PREFS] = str(self.prefs_file)
-            self.cfg = load(self.config_path)
+            self.cfg = load(self.config_path, strict_preferences=strict_preferences)
         return self.cfg
 
     @property
@@ -128,9 +128,11 @@ class Desktop:
                 self.cancel_recovery()
                 self.service.recoveries = 0
                 self.service.restart_cancelled = False
-                self.reload_config()
+                self.reload_config(strict_preferences=True)
                 self.account(self.cfg)
                 self.service_cfg = self.cfg
+            else:
+                prefs.load_from_env()  # 自动恢复同样核对磁盘上已保存的接收范围。
             cfg = self.service_cfg
             managed = bool(cfg["napcat"].get("managed_dir"))
             if managed and (PROGRAM_ROOT / "protocol-skipped").is_file():

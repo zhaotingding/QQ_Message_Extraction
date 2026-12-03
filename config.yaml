@@ -68,7 +68,6 @@ summary:
 # 协议端脚本与安装目录；qq_path 为空时从注册表定位 QQ。
 napcat:
   start_script: tools/start_napcat.bat
-  restart_script: tools/重启协议端.bat
   dir: ''                  # 在设置页填写本机安装目录，不提交个人路径
   log_file: data/logs/napcat.log
   qq_path: ''

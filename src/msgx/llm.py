@@ -437,7 +437,7 @@ class LLM:
         cost = None
         configured_tier = self.cfg.get("api", {}).get("service_tier", "default") if official else ""
         requested_tier = data.get("_requested_service_tier", configured_tier) if official else ""
-        estimated_tier = tier or requested_tier
+        estimated_tier = requested_tier if tier in ("", "auto") else tier
         if usage is not None and (not official or estimated_tier in ("default", "priority", "fast", "flex")):
             cost = self.cost_cny(int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0)),
                                  int(usage.get("prompt_cache_hit_tokens", 0)), ts=started, service_tier=estimated_tier,
@@ -451,6 +451,8 @@ class LLM:
         status = terminal_error or ("完成" if complete else f"输出未完成（{reason}）")
         if official and configured_tier == "flex" and requested_tier == "default":
             status += "，Flex资源不足已转Standard"
+        if usage is not None and cost is None:
+            status += f"，服务等级 {tier} 费率未知"
         if usage is None:
             status += "，用量未知"
         elif self.cache_write_multiplier(payload["model"]) != 1 and usage.get("prompt_cache_write_tokens") is None:
@@ -466,7 +468,7 @@ class LLM:
                                             "cache_write_multiplier": self.cache_write_multiplier(payload["model"]),
                                             "requested_service_tier": requested_tier,
                                             "configured_service_tier": configured_tier,
-                                            "service_tier_source": "response" if tier_returned else f"request_{requested_tier}" if official else "unknown"} if "api" in self.cfg else None,
+                                            "service_tier_source": "response" if tier_returned and tier != "auto" else f"request_{requested_tier}" if official else "unknown"} if "api" in self.cfg else None,
                                    summary_key=request_key)
         if complete:
             log.info("API 请求成功 · %s · 输入 %s / 输出 %s Token", purpose,
