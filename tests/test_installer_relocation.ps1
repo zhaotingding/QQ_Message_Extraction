@@ -48,6 +48,19 @@ try {
 
     Assert-Validation $old $new $uninstallCommand ''
     if (Test-Path -LiteralPath $new) { throw '预检不应创建新程序目录' }
+    # 用临时目录中的本地回环进程代替协议端，验证只读预检绝不终止运行实例。
+    $nested = Join-Path $old 'component'
+    New-Item -ItemType Directory -Path $nested | Out-Null
+    $fixtureExe = Join-Path $nested 'msgx-fixture-ping.exe'
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32/ping.exe') -Destination $fixtureExe
+    $fixture = Start-Process -FilePath $fixtureExe -ArgumentList '-t', '127.0.0.1' -WindowStyle Hidden -PassThru
+    try {
+        Assert-Validation $old $new $uninstallCommand '请先正常关闭运行中的程序'
+        if ($fixture.HasExited) { throw '迁移预检终止了运行中的测试组件' }
+    } finally {
+        if (-not $fixture.HasExited) { $fixture.Kill(); $fixture.WaitForExit() }
+        $fixture.Dispose()
+    }
     if (Get-ChildItem -LiteralPath $scratch -Force -Filter '.msgx-relocation-*') { throw '预检探针未删除' }
     Assert-Validation $old (Join-Path $old.ToUpperInvariant() '另一个位置') $uninstallCommand '与原程序目录分开'
     Assert-Validation $old $new ('"' + (Join-Path $scratch "Uninstall $exeName") + '" /currentuser') '与原程序目录不一致'

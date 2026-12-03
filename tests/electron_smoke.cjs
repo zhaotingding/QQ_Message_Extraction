@@ -90,10 +90,11 @@ async function run() {
   let evaluate
   try {
     const address = await wait(async () => {
+      if (gui.exitCode != null || gui.signalCode) throw Error('隔离窗口提前退出：' + (gui.exitCode ?? gui.signalCode) + '\n' + startup.slice(-1500))
       const marker = path.join(isolated, '.ui', 'electron', 'DevToolsActivePort')
       const value = await fs.readFile(marker, 'utf8').catch(() => '')
       return value.split('\n')[0].trim()
-    }, '未取得 Electron 验收调试端口：' + isolated)
+    }, '未取得 Electron 验收调试端口：' + isolated, 400)
     const page = await wait(async () => {
       const pages = await (await fetch('http://127.0.0.1:' + address + '/json/list')).json()
       return pages.find(item => item.url === 'msgx://app/index.html')
@@ -110,7 +111,12 @@ async function run() {
       const resolve = pending.get(result.id)
       if (resolve) { pending.delete(result.id); resolve(result) }
     })
+    socket.addEventListener('close', () => {
+      for (const resolve of pending.values()) resolve({ error: { message: '隔离窗口的调试连接已关闭' } })
+      pending.clear()
+    })
     const send = (method, params = {}, sessionId) => new Promise(resolve => {
+      if (socket.readyState !== WebSocket.OPEN) return resolve({ error: { message: '隔离窗口未连接' } })
       const key = ++id
       pending.set(key, resolve)
       socket.send(JSON.stringify({ id: key, method, params, sessionId }))
@@ -157,8 +163,35 @@ async function run() {
       await fs.writeFile(path.join(isolated, filename), Buffer.from(shot.result.data, 'base64'))
     }
     await wait(() => evaluate("document.querySelectorAll('#navigation button').length === 6"), '主导航未构建')
-    assert.equal(await evaluate("fetch('msgx://app/missing/page.html').then(r=>r.status)"), 404)
+    const absent = 'msgx://app/missing/resource.png'
+    let missingStatus
+    const inspectResource = event => {
+      const packet = JSON.parse(event.data)
+      if (packet.method === 'Network.responseReceived' && packet.params.response.url === absent) {
+        missingStatus = packet.params.response.status
+      }
+    }
+    await send('Network.enable')
+    socket.addEventListener('message', inspectResource)
+    try {
+      await evaluate("(new Image()).src='msgx://app/missing/resource.png'")
+      await wait(() => missingStatus, '未收到缺失资源的响应状态')
+      assert.equal(missingStatus, 404)
+    } finally {
+      socket.removeEventListener('message', inspectResource)
+    }
     assert.equal(await evaluate("window.msgx.call('settings.api.import', {path:'unselected.yaml'}).then(()=>false,()=>true)"), true)
+    async function closeWindow() {
+      // 使用窗口自己的保存和关停握手。只有进程实际正常退出才算通过。
+      void evaluate("window.msgx.call('desktop.requestClose')").catch(() => {})
+      let deadline
+      try {
+        const code = await Promise.race([exited, new Promise((_, reject) => {
+          deadline = setTimeout(() => reject(Error('隔离窗口在 20 秒内未退出')), 20000)
+        })])
+        assert.equal(code, 0, '隔离窗口非正常退出')
+      } finally { clearTimeout(deadline) }
+    }
     const checkReader = () => require('./electron_reader_smoke.cjs')(
       evaluate, capture, frameValue, text => send('Input.insertText', {text}))
     if (process.argv.includes('--reader-only') || process.argv.includes('--groups-only')) {
@@ -169,8 +202,7 @@ async function run() {
         : await checkReader())
       await evaluate("window.msgx.call('status.stop')")
       await wait(() => evaluate("window.msgx.call('status.read').then(s=>!s.serviceRunning)"), '隔离服务未退出')
-      void send('Page.close')
-      await Promise.race([exited, pause(5000).then(() => { if (gui.exitCode == null) throw Error('专项验收窗口未退出') })])
+      await closeWindow()
       passed = true
       return
     }
@@ -392,14 +424,13 @@ async function run() {
     await wait(() => evaluate("window.msgx.call('status.read').then(s => !s.serviceRunning)"), '接收服务未停止')
     await light('idle')
     console.log('运行状态提示灯白、绿、红、白切换通过')
-    void send('Page.close')
-    await Promise.race([exited, pause(5000).then(() => { if (gui.exitCode == null) throw new Error('窗口未退出') })])
+    await closeWindow()
     passed = true
     console.log('隔离接收进程已停止，窗口已退出：' + isolated)
   } finally {
     protocol?.close()
     if (gui.exitCode == null) {
-      if (evaluate) await evaluate("window.msgx.call('status.stop')").catch(() => {})
+      if (evaluate) await Promise.race([evaluate("window.msgx.call('status.stop')").catch(() => {}), pause(2000)])
       gui.kill()
     }
     socket?.close()
@@ -409,8 +440,13 @@ async function run() {
   }
 }
 
+let completed = false
+process.once('beforeExit', () => {
+  if (!completed && !process.exitCode) { console.error('Electron 验收提前结束'); process.exitCode = 1 }
+})
 run().then(() => {
   if (!process.argv.some(flag => flag === '--reader-only' || flag === '--groups-only')) {
     execFileSync(process.execPath, [...process.execArgv, __filename, ...process.argv.slice(2), '--groups-only'], { stdio: 'inherit' })
   }
+  completed = true
 }).catch(error => { console.error(error); process.exitCode = 1 })
