@@ -35,6 +35,11 @@ if (process.platform === 'win32') {
   try {
     fs.writeFileSync(pending, Buffer.from(executable.generate()))
     fs.renameSync(pending, path.join(dist, filename))
+  } catch (error) {
+    if (['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) {
+      throw new Error('请先关闭正在使用此运行时的桌面窗口，再重新准备启动程序。', { cause: error })
+    }
+    throw error
   } finally {
     fs.rmSync(pending, { force: true })
   }

@@ -8,6 +8,20 @@ const { join } = require('node:path')
 const { configureSignedFeed, readPublicKey } = require('../installer/signed-feed.cjs')
 const providerApi = createRequire(join(__dirname, '../desktop/package.json'))('electron-updater/out/providers/Provider')
 
+test('报告子帧只打开刚选中的网页链接', async () => {
+  const { openReportLink } = require('../desktop/report-links.cjs')
+  const entry = 'msgx://app/index.html', url = 'https://example.invalid/article'
+  const opened = []
+  const frame = { url: 'msgx://report/period/id-1', parent: {url: entry}, executeJavaScript: async () => url }
+  const event = { frame, initiator: frame, url }
+  const open = value => opened.push(value)
+  await openReportLink(event, entry, open)
+  frame.executeJavaScript = async () => false
+  await openReportLink(event, entry, open)
+  await openReportLink({...event, url:'about:blank'}, entry, open)
+  assert.deepEqual(opened, [url])
+})
+
 function setup(version = '1.0.6') {
   const updater = new EventEmitter()
   updater.checkForUpdates = async () => ({ isUpdateAvailable: true, updateInfo: { version } })

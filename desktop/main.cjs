@@ -1,4 +1,5 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, net, protocol, session } = require('electron')
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, net, protocol, session, shell } = require('electron')
+const { openReportLink } = require('./report-links.cjs')
 const { spawn } = require('node:child_process')
 const { createInterface } = require('node:readline')
 const { pathToFileURL } = require('node:url')
@@ -312,7 +313,11 @@ if (!app.requestSingleInstanceLock()) {
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     window.webContents.on('will-navigate', event => event.preventDefault())
     window.webContents.on('will-frame-navigate', event => {
-      if (!event.isMainFrame && !event.url.startsWith('msgx://report/')) event.preventDefault()
+      if (event.isMainFrame || event.url.startsWith('msgx://report/')) return
+      event.preventDefault()
+      void openReportLink(event, entry, url => shell.openExternal(url)).catch(error => {
+        if (!window.isDestroyed()) dialog.showErrorBox('无法打开报告链接', error.message)
+      })
     })
     const updater = installed && !msgxLocalPreview && process.platform === 'win32'
       ? require('electron-updater').autoUpdater : null

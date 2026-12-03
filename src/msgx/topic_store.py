@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS topic_editions (
 
 
 class TopicStore:
+    def __init__(self, connection):
+        self.conn = connection
+
     def _topic_metadata(self, key=None):
         # 离线读者也可以打开尚未由新版服务初始化的旧库。
         if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='topic_editions'").fetchone():

@@ -73,7 +73,7 @@ const config = {
   electronVersion: manifest.devDependencies.electron,
   ...(options['electron-zip'] ? { electronDist: path.resolve(options['electron-zip']) } : {}),
   directories: { output, buildResources: path.dirname(icon) },
-  files: ['main.cjs', 'preload.cjs', 'renderer/**',
+  files: ['main.cjs', 'preload.cjs', 'report-links.cjs', 'renderer/**',
     { from: installer, to: 'installer', filter: ['update.cjs', 'signed-feed.cjs', 'installed-profile.cjs'] }],
   extraResources: [
     ...(!preview ? [{ from: path.resolve(publicFile), to: 'update-public.pem' }] : []),

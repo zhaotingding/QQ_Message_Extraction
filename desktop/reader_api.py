@@ -224,8 +224,18 @@ def handle(ctx, action: str, payload: dict):
         from msgx.topic_reports import canonical, search_terms
         name = canonical(payload["name"])
         terms = search_terms(name, payload["keywords"])
-        with closing(Store(abs_path(ctx.cfg, "db_path"))) as store:
-            store.save_topic_keywords(name.casefold(), name, terms, int(payload["revision"]))
+        db = abs_path(ctx.cfg, "db_path")
+        revision = int(payload["revision"])
+        if db.is_file():
+            import sqlite3
+            from msgx.topic_store import TOPIC_SCHEMA, TopicStore
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=rw", uri=True, timeout=3)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.executescript(TOPIC_SCHEMA)
+                TopicStore(conn).save_topic_keywords(name.casefold(), name, terms, revision)
+        else:
+            with closing(Store(db)) as store:
+                store.save_topic_keywords(name.casefold(), name, terms, revision)
         return {"name": name, "keywords": terms}
     if action == "reader.periodHtml":
         from msgx.summarize import md_to_html
