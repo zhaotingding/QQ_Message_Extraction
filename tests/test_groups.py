@@ -68,9 +68,9 @@ check("老行属主为空（未知，不当成别人的群）",
 
 print("\n=== 属主写入：空属主不覆盖已知属主 ===")
 st = new_store()
-st.upsert_group("200", "AI 群", "1443685390")
+st.upsert_group("200", "AI 群", "1000002")
 st.upsert_group("200", "", "")  # 拿不到 get_login_info 的情形
-check("已知属主被保住", st.groups_with_owner()[0]["bot_uin"] == "1443685390",
+check("已知属主被保住", st.groups_with_owner()[0]["bot_uin"] == "1000002",
       st.groups_with_owner()[0]["bot_uin"])
 st.upsert_group("200", "", "999")
 check("有属主时可以改写（换账号登录后要能纠正）",

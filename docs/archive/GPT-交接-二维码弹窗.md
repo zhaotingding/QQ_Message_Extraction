@@ -1,7 +1,7 @@
 # 交给 GPT 的完整交接提示词：修复「重启协议端后二维码图片窗口不弹出」
 
 > 历史交接记录：以下任务和代码位置属于当时版本，不代表当前待办。当前约束见
-> [项目维护 Skill](../.agents/skills/msgx-maintenance/SKILL.md)；旧诊断工具和本地证据的位置见 [开发文件归档清单](开发文件归档清单.md)。
+> [项目维护 Skill](../../.agents/skills/msgx-maintenance/SKILL.md)；旧诊断工具和本地证据的位置见 [开发文件归档清单](../开发文件归档清单.md)。
 
 > 用法：把本文件全文作为提示词发给 GPT（或任何 AI），让它按「待查方向」继续修。
 > 本文档自包含：项目背景、环境、已做过的全部工作、证据、代码位置、约束、验收标准。
@@ -19,7 +19,7 @@
 
 ## 1. 项目背景（自包含，不需要外部上下文）
 
-**项目**：`消息萃取-MCP`（代码根目录 `D:\Dev\MCP\消息萃取-MCP`）
+**项目**：`消息萃取-MCP`（代码根目录 `<项目目录>`）
 QQ 群消息萃取服务：NapCatQQ（注入桌面 QQ 的 OneBot 11 协议端）→ 反向 WebSocket →
 本服务（aiohttp）接收 → SQLite 落库 → 图片 OCR/视觉理解（DeepSeek）→ 打分 → 摘要 →
 Windows 托盘通知。**绝不自动应答**（降风控）。
@@ -33,7 +33,7 @@ Windows 托盘通知。**绝不自动应答**（降风控）。
 ```
 消息萃取.exe（约 8MB，PyInstaller --onefile --noconsole 的"启动器"，内嵌 python313.dll，
              只做一件事：找到 .venv 并 Popen 子进程；包内没有 tkinter/PIL/msgx，勿往这方面猜）
-  └─ Popen: D:\Dev\MCP\消息萃取-MCP\.venv\Scripts\pythonw.exe  tools\gui_entry.py
+  └─ Popen: <项目目录>\.venv\Scripts\pythonw.exe  tools\gui_entry.py
        └─ sys.path.insert(src) → from msgx.gui import main → App(Tk) → mainloop()
             └─ GUI 再以子进程启动服务（pythonw -m msgx...），通过 HTTP /health 每 2s 轮询
 ```
@@ -45,13 +45,13 @@ exe** 才会加载新代码（旧界面进程继续跑旧代码）。GUI 窗口�
 **环境**：
 - 唯一 Python 环境：项目内 `.venv`，基础解释器是 **Anaconda Python 3.13.5**
   （有 tkinter、PIL.ImageTk —— 两个都已实测 import OK）。
-- ⚠️ 系统里另一个受管 Python（`C:\Users\john1\.workbuddy\binaries\python\...3.13.12`）
+- ⚠️ 系统里另一个受管 Python（`<用户目录>\.workbuddy\binaries\python\...3.13.12`）
   是精简构建、**没有 tkinter**，不要用它跑界面测试。
-- 跑测试：`cd D:\Dev\MCP\消息萃取-MCP && .venv\Scripts\python.exe tests\run_all.py`
+- 跑测试：`cd <项目目录> && .venv\Scripts\python.exe tests\run_all.py`
   （当前 9 组 357 项，全绿）。
 - NapCat 在 `D:\App\NapCat\`（v4.18.28），QQ 在 `D:\App\QQ\`（QQNT v9.9.33）。
   QQ 数据目录 `D:\App\QQ\QQ聊天消息\Tencent Files\<uin>\nt_qq\nt_db\nt_msg.db-wal`。
-- 本机两个 QQ 账号：大号 `1371109209`（勿动）、**监听小号 `1443685390`（扫码要扫这个）**。
+- 本机两个 QQ 账号：大号 `1000001`（勿动）、**监听小号 `1000002`（扫码要扫这个）**。
 
 **Git**：main 分支，当前版本 **v0.5.6**（commit `0393236`），357 项测试全绿。
 
@@ -167,7 +167,7 @@ qr_shown_mtime / _qr_fail_logged / qr_win / events(queue.Queue)`。
 3. 用户是低容忍度、直接反馈型：修 bug 时**不要引入新的弹窗/确认框**（他已经受够了
    乱弹窗）；日志文案要可读、不吓人。
 4. **绝不自动应答/自动登录/自动重启用户账号**：自动化只到「弹二维码」为止（风控）。
-5. 不要动 `config.toml`（历史文件名，现已迁移为 `config.yaml`）里与本案无关的字段；不要动大号（1371109209）相关的一切。
+5. 不要动 `config.toml`（历史文件名，现已迁移为 `config.yaml`）里与本案无关的字段；不要动大号（1000001）相关的一切。
 6. 代码风格与现仓库一致：中文注释、注释讲「为什么」、每个修复注明版本与根因；
    改完更新 `CHANGELOG.md`（发版 = 改 `src/msgx/__init__.py` 的 `__version__` →
    CHANGELOG → commit → `git tag vX.Y.Z`）。
@@ -181,7 +181,7 @@ qr_shown_mtime / _qr_fail_logged / qr_win / events(queue.Queue)`。
 
 1. 完全关闭界面 → 双击 `消息萃取.exe` → 点一次「重启协议端」→ UAC 点「是」→
    **60 秒内**二维码图片窗口自动弹出（或系统图片查看器打开二维码），扫小号
-   `1443685390` 能登录成功，服务「协议端」显示已连接，消息恢复入库。
+   `1000002` 能登录成功，服务「协议端」显示已连接，消息恢复入库。
 2. 在「旧连接还挂着」的冻结状态下点重置，弹窗依然可靠出现（保护窗生效）。
 3. 图片正被 NapCat 重写时点击/检测，不会永久丢码（重试生效）。
 4. 人为让 `_dispatch_event` 抛异常（临时代码验证即可），健康刷新与后续弹窗不死（泵兜底生效）。
@@ -193,7 +193,7 @@ qr_shown_mtime / _qr_fail_logged / qr_win / events(queue.Queue)`。
 
 ```bat
 :: 诊断（进程/连接/二维码/上游 QQ 库，一条命令出结论）
-cd /d D:\Dev\MCP\消息萃取-MCP
+cd /d <项目目录>
 .venv\Scripts\python.exe tools\diagnose_freeze.py --no-probe
 
 :: 协议端启动/重置时间线（用户每次点按钮都有记录）

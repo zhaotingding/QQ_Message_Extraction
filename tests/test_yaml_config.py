@@ -71,7 +71,7 @@ class YamlTests(unittest.TestCase):
         self.assertNotEqual(cfg["media"]["analysis"]["daily_budget_cny"], 10)
 
     def test_scalar_types_regex_paths_and_multiline_roundtrip(self):
-        data = {"account": "01371109209", "groups": ["867701092"],
+        data = {"account": "01000001", "groups": ["867701092"],
                 "names": {"00123": "技术群"}, "enabled": False, "price": .1,
                 "keywords": ["on", "false", "2026-10-13", r"re:\bGPT\d+\b"],
                 "path": r"D:\App\QQ\QQ.exe", "prompt": "第一行\n第二行\n"}
@@ -163,7 +163,7 @@ class YamlTests(unittest.TestCase):
         self.assertNotIn(secret, str(result.exception))
 
     def test_preferences_preserve_explicit_empty_and_overlay(self):
-        data = {"qq_account": "01371109209", "message_keywords": [r"re:\bGPT\d+"],
+        data = {"qq_account": "01000001", "message_keywords": [r"re:\bGPT\d+"],
                 "filters": {"blocked_senders": []}, "napcat_hidden": False}
         path = prefs.prefs_path(self.root)
         self.assertEqual(path.name, "preferences.yaml")
