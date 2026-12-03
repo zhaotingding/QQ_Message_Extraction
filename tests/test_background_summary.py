@@ -71,6 +71,101 @@ class BackgroundSummaryTests(unittest.IsolatedAsyncioTestCase):
         return await Summarizer(self.llm.cfg, self.store, self.llm).run_period(
             "daily", date(2026, 10, 8), date(2026, 10, 9))
 
+    async def test_missing_accepted_response_only_replaced_after_separate_confirmation(self):
+        @asynccontextmanager
+        async def post(url, **options):
+            self.posts.append(json.loads(options["data"]))
+            yield response("queued", identity=f"resp_sample_{len(self.posts)}")
+
+        @asynccontextmanager
+        async def get(url, **options):
+            self.gets.append(url)
+            if url.endswith("resp_sample_1"):
+                error = {"error":{"type":"invalid_request_error","message":"Response with id 'resp_sample_1' not found."}}
+                yield SimpleNamespace(status=404, headers={"x-request-id":"req_lookup"}, text=AsyncMock(return_value=json.dumps(error)))
+            else:
+                yield response("completed", identity="resp_sample_2")
+
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.store, pipe.llm, pipe.cfg = self.store, self.llm, self.cfg
+        pipe._stop = asyncio.Event()
+        pipe.summarizer = Summarizer(self.cfg, self.store, self.llm)
+        pipe._init_summary_scheduler()
+        args = ("daily", date(2026,10,8), date(2026,10,9))
+        client = SimpleNamespace(post=post, get=get)
+        self.llm.session = AsyncMock(return_value=client)
+        with patch("msgx.config.api_key", return_value="synthetic-key"), patch("msgx.llm.asyncio.sleep", new=AsyncMock()):
+            self.assertFalse(await pipe._ensure_summary_period(*args, 100, {}))
+            job = self.store.summary_job(*self.key)
+            self.assertEqual(job["state"], "blocked")
+            self.assertIn("找不到", job["error"])
+            self.assertEqual(pipe.summary_schedule_status()["failures"][0]["recovery_action"], "missing")
+            self.assertFalse(await pipe._ensure_summary_period(*args, 120, {}))
+            pipe.retry_summary_job(*self.key, confirmed=True, revision=job["updated_at"], mode="retrieve")
+            with patch.object(Summarizer, "_progress") as progress:
+                self.assertFalse(await pipe._ensure_summary_period(*args, 130, {}))
+            messages = [c.args[0] for c in progress.call_args_list]
+            self.assertTrue(any("沿用原响应 ID" in m for m in messages))
+            self.assertFalse(any("提交全部消息" in m for m in messages))
+            revision = self.store.summary_job(*self.key)["updated_at"]
+            self.assertEqual((len(self.posts),len(self.gets)), (1,2))
+            self.assertEqual(self.store.api_usage_details()["items"], [])
+            for confirmed, stamp in ((False,revision), (True,job["updated_at"])):
+                with self.assertRaises(ValueError):
+                    pipe.retry_summary_job(*self.key, confirmed=confirmed, revision=stamp, mode="regenerate")
+            self.assertEqual(self.store.summary_request(self.key)["response_id"], "resp_sample_1")
+            pipe.retry_summary_job(*self.key, confirmed=True, revision=revision, mode="regenerate")
+            with self.assertRaises(ValueError):
+                pipe.retry_summary_job(*self.key, confirmed=True, revision=revision, mode="regenerate")
+            self.assertTrue(self.store.claim_summary_job(*self.key, 135))
+            self.store.close()
+            self.store = Store(self.folder / "messages.db")
+            pipe.store = pipe.summarizer.store = self.llm.store = self.store
+            pipe._recover_summary_jobs(136)
+            self.assertEqual(self.store.summary_job(*self.key)["attempts"], 0)
+            self.store.conn.execute("DELETE FROM messages")
+            self.store.conn.commit()
+            with patch.object(LLM, "budget_wait_reason", return_value="等待预算"):
+                self.assertFalse(await pipe._ensure_summary_period(*args, 140, {}))
+            self.assertEqual(len(self.posts), 1)
+            with patch.object(pipe, "_due_summary_periods", return_value=[]):
+                await pipe._catch_up_summaries()
+            self.assertEqual(self.store.summary_job(*self.key)["state"], "done")
+        self.assertEqual(len(self.posts), 2)
+        self.assertEqual(self.posts[0]["input"], self.posts[1]["input"])
+        self.assertEqual(self.gets[-1].split("/")[-1], "resp_sample_2")
+        self.assertEqual(self.store.summary_job(*self.key)["attempts"], 1)
+        self.assertEqual(len(self.store.api_usage_details()["items"]), 1)
+        history = self.store.conn.execute("SELECT * FROM summary_request_replacements").fetchall()
+        self.assertEqual([(r["response_id"],r["request_id"]) for r in history], [("resp_sample_1","req_original")])
+        self.assertIsNone(self.store.replacement_snapshot(self.key))
+
+    async def test_legacy_or_unrelated_404_cannot_authorize_a_fresh_request(self):
+        metadata = {"signature":"signature", "api":{"model":"isolation"}, "active_api_profile":"test",
+                    "report_info":{"prepared":{"blocks":[["材料",[1]]]}}}
+        self.store.start_summary_request(self.key, metadata, 90)
+        self.store.update_summary_request(self.key, response_id="resp_accepted", request_id="req_original")
+        self.store.save_summary_job(*self.key, "blocked", now=100, error="HTTP 404：API 请求未成功")
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.store, pipe._summary_wake = self.store, asyncio.Event()
+        for status, error in [(404, {"type":"invalid_request_error","message":"Response with id 'resp_other' not found."}),
+                              (404, {"code":"model_not_found"}), (404, {}), (403, {"code":"permission_denied"}),
+                              (503, {})]:
+            @asynccontextmanager
+            async def get(url, **options):
+                yield SimpleNamespace(status=status, headers={}, text=AsyncMock(return_value=json.dumps({"error":error})))
+            self.llm.session = AsyncMock(return_value=SimpleNamespace(get=get))
+            with self.subTest(status=status, error=error), self.assertRaises((APIRequestRejected, BackgroundResponsePending)):
+                await self.llm._background_response({}, self.key, self.store.summary_request(self.key))
+            self.assertEqual(self.store.summary_jobs_in_state("blocked")[0]["recovery_action"], "retrieve")
+            with self.assertRaises(ValueError):
+                pipe.retry_summary_job(*self.key, confirmed=True, revision=100, mode="regenerate")
+            self.assertEqual(self.store.summary_job(*self.key)["updated_at"], 100)
+        self.store.mark_response_missing(self.key, "resp_other")
+        self.assertFalse(self.store.summary_request(self.key)["lookup_missing"])
+        self.assertEqual(self.store.conn.execute("SELECT count(*) FROM summary_request_replacements").fetchone()[0], 0)
+        self.assertEqual(self.posts, [])
+
     async def test_sol_flex_rejected_locally_then_standard_uses_one_new_post(self):
         legacy = {**api_settings.DEFAULTS, "model": "gpt-6.2-sol", "reasoning": "max", "service_tier": "flex"}
         # 已保存的不兼容档案仍可打开编辑，不能阻断应用启动，也不能提交付费任务。

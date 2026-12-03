@@ -255,6 +255,7 @@ class Summarizer:
         self.report_dir: Path = abs_path(cfg, "report_dir")
         self.report_dir.mkdir(parents=True, exist_ok=True)
         self._digest_lock = asyncio.Lock()
+        self._resume_step = None
         self.progress = {"state": "idle", "message": "", "started_at": 0.0}
 
     def _progress(self, message: str) -> None:
@@ -325,16 +326,23 @@ class Summarizer:
             raise RuntimeError("已有摘要正在生成，请等待完成，避免重复请求")
         async with self._digest_lock:
             worker = self
+            frozen_info = None
             if isinstance(self.llm, LLM):
-                llm = self.llm.snapshot()
-                saved = self.store.summary_request((kind, start.isoformat(), end.isoformat()))
-                if saved and saved["response_id"]:
-                    llm = self.llm.resume_snapshot(saved["metadata"])
+                key = (kind, start.isoformat(), end.isoformat())
+                saved = self.store.summary_request(key)
+                retrieving = bool(saved and saved["response_id"])
+                frozen = saved["metadata"] if retrieving else self.store.replacement_snapshot(key)
+                if frozen:
+                    llm = self.llm.resume_snapshot(frozen)
+                    frozen_info = frozen["report_info"]
                 else:
+                    llm = self.llm.snapshot()
                     version = self.store.active_prompt_version()  # 新任务冻结当前动态版本，旧任务恢复原材料。
                     llm.cfg = {**llm.cfg, "summary": {**llm.cfg.get("summary", {}),
                                "_observations": version["data"] if version else None}}
                 worker = Summarizer(llm.cfg, self.store, llm)
+                if retrieving:
+                    worker._resume_step = (frozen["signature"], bool(saved["result"]))
                 if urlsplit(llm.llm["base_url"]).hostname == "api.openai.com":
                     worker._request_key = (kind, start.isoformat(), end.isoformat())
             else:
@@ -348,7 +356,7 @@ class Summarizer:
             self.progress = {"state": "running", "message": f"正在检查{PERIOD_LABELS[kind]}材料", "started_at": time.time()}
             worker.progress = self.progress
             try:
-                result = await worker._run_period(kind, start, end, limit)
+                result = await worker._run_period(kind, start, end, limit, frozen_info)
                 self.progress.update(state="done", message="摘要已生成" if result else "该周期没有可总结的内容")
                 return result
             except Exception as exc:
@@ -369,24 +377,21 @@ class Summarizer:
             raise MissingSummary(kind, start, end)
         return None
 
-    async def _run_period(self, kind: str, start: date, end: date, limit: int) -> dict | None:
+    async def _run_period(self, kind: str, start: date, end: date, limit: int, frozen_info=None) -> dict | None:
         start_ts, end_ts = self._day_bounds(start)[0], self._day_bounds(end)[0]
         existing = self.store.summary_for_window(kind, start_ts, end_ts)
         if existing:
             self._progress(f"{PERIOD_LABELS[kind]}已完成，直接复用，不重复调用 API")
             return self._saved_result(existing)
         request_key = getattr(self, "_request_key", None)
-        saved = self.store.summary_request(request_key) if request_key else None
-        if saved and saved["response_id"]:
-            info = saved["metadata"]["report_info"]
-            self._report_info = info
-            self._progress("正在取回已接受的后台摘要，不重新上传原始消息")
-            content = await self._summarize_blocks(**info["prepared"])
-            return self._save_period_content(content, info)
+        if frozen_info:
+            self._report_info = frozen_info
+            content = await self._summarize_blocks(**frozen_info["prepared"])
+            return self._save_period_content(content, frozen_info)
         if kind == "daily":
             if self.store.count_messages_window(start_ts, end_ts) == 0:
                 return None
-            if request_key and not saved:
+            if request_key and not self.store.summary_request(request_key):
                 # 空周期及已有成稿无需请求；新日报可在读取数万条材料前拒绝不兼容档位。
                 api = self.cfg.get("api", {})
                 check_service_tier(self.llm.llm["base_url"], self.llm.llm["model"], api.get("service_tier", "default"))
@@ -486,7 +491,7 @@ class Summarizer:
         path = self._write_report(issue, info, chars)
         self.store.add_summary("digest", info["start"], info["end"], info["count"], issue.content, info["kind"], str(path), info["source_sig"])
         if getattr(self, "_request_key", None):
-            self.store.clear_summary_request(self._request_key)
+            self.store.clear_summary_request(self._request_key, completed=True)
         return self._saved_result(self.store.summary_for_window(info["kind"], info["start"], info["end"]))
 
     async def _run_day(self, day: date, limit: int) -> dict | None:
@@ -549,6 +554,12 @@ class Summarizer:
                 return content
         try:
             options = {}
+            if self._resume_step and key == self._resume_step[0]:
+                self._progress("正在读取本地已保存的后台摘要结果" if self._resume_step[1] else "正在取回已接受的后台摘要，沿用原响应 ID")
+            elif purpose == "摘要总结":
+                self._progress("正在一次提交全部消息并等待完整摘要")
+            elif purpose == "超上下文合并":
+                self._progress("正在一次合并全部分块结果")
             if getattr(self, "_request_key", None):
                 options = dict(request_key=self._request_key, request_signature=key, report_info=self._report_info)
             content = await self.llm.chat(
@@ -581,7 +592,6 @@ class Summarizer:
             source_ids = list(dict.fromkeys(rid for _text, ids in blocks for rid in ids))
             tokens = _estimate_summary_input(system, body)
             if tokens <= input_limit:
-                self._progress("正在一次提交全部消息并等待完整摘要" if not checkpoint else "正在一次合并全部分块结果")
                 return await self._request(system, body, source_ids, output_tokens,
                                            "摘要总结" if not checkpoint else "超上下文合并", checkpoint)
             checkpoint = True

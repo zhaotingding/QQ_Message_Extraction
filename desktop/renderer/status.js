@@ -102,6 +102,28 @@ export function mount(container, app) {
     }
   }
 
+  function recoveryControls(job, label) {
+    const period = job.start_date + ' — ' + job.end_date
+    if (job.recovery_action === 'missing' || job.recovery_action === 'retrieve') {
+      const query = button('查询原结果', () => operate('status.retrySummary', {...job, retrieve_only: true}))
+      if (job.recovery_action === 'missing') {
+        return [el('small', {'data-tone':'failure'}, '服务端找不到原响应（404）。重新生成可能再次计费。'),
+          query, button('重新生成' + label, async () => {
+            if (await app.confirm('重新生成' + label, period + ' 的原响应已查不到。将使用原任务保存的材料和模型档案发起新请求。原请求费用未知，本次可能再次计费。')) {
+              await operate('status.regenerateSummary', {...job, confirmed: true})
+            }
+          })]
+      }
+      const legacy = /^HTTP 404\b/.test(job.error || '')
+      return [legacy ? el('small', {}, '旧记录提示 HTTP 404，请先查询原结果。') : null, query]
+    }
+    return button('确认补生成', async () => {
+      if (await app.confirm('补生成摘要', '补生成 ' + period + ' 的摘要。原请求可能已计费，重新生成可能重复收费。')) {
+        await operate('status.retrySummary', job)
+      }
+    })
+  }
+
   function renderReports(health) {
     const task = health.summary_schedule || {}
     const { failures = [], next_runs: nextRuns = {} } = task
@@ -146,11 +168,7 @@ export function mount(container, app) {
             job.start_date + ' — ' + job.end_date),
           /HTTP 401\b|code=invalid_api_key\b/.test(job.error || '') ?
             el('small', { 'data-tone': 'failure' }, '密钥认证失败，请在「设置 → 模型与 API 密钥」核对摘要档案') : null,
-          button('确认补生成', async () => {
-            if (await app.confirm('补生成摘要', '补生成 ' + job.start_date + ' — ' + job.end_date + ' 的摘要。原请求可能已计费，重新生成可能重复收费。')) {
-              await operate('status.retrySummary', job)
-            }
-          }))))
+          recoveryControls(job, label))))
     }))
   }
 

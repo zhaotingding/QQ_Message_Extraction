@@ -219,6 +219,24 @@ async function run() {
     assert.equal(queue.buttons, 0, '已确认任务不用重复点击')
     assert.match(await evaluate("document.querySelector('.summary-retry small').textContent"), /^\d{4}-\d{2}-\d{2} — \d{4}-\d{2}-\d{2}$/)
     assert.equal(await evaluate("document.querySelector('.status-summary').textContent.includes('隔离请求失败示例')"), false)
+    const missingRow = "[...document.querySelectorAll('.summary-retry')].find(r=>r.textContent.includes('服务端找不到原响应'))"
+    const oldRow = "[...document.querySelectorAll('.summary-retry')].find(r=>r.textContent.includes('旧记录提示 HTTP 404'))"
+    assert.deepEqual(await evaluate(`[...${oldRow}.querySelectorAll('button')].map(b=>b.textContent)`), ['查询原结果'])
+    assert.deepEqual(await evaluate(`[...${missingRow}.querySelectorAll('button')].map(b=>b.textContent)`), ['查询原结果', '重新生成日报'])
+    const missingJob = await evaluate("window.msgx.call('status.read').then(s=>s.health.summary_schedule.failures.find(j=>j.recovery_action==='missing'))")
+    const clickRegenerate = () => evaluate(missingRow + ".querySelectorAll('button')[1].click(); true")
+    await clickRegenerate()
+    await wait(() => evaluate("!!document.querySelector('.action-confirm[open]')"), '重新生成须单独确认')
+    const confirmText = await evaluate("document.querySelector('.action-confirm p').textContent")
+    assert.ok(confirmText.includes(missingJob.start_date) && confirmText.includes('再次计费'))
+    await evaluate("document.querySelector('.action-confirm .confirm-no').click()")
+    await wait(() => evaluate("!document.querySelector('.action-confirm[open]')"), '取消未关闭对话框')
+    assert.equal(await evaluate("window.msgx.call('status.read').then(s=>s.health.summary_schedule.failures.find(j=>j.recovery_action==='missing').updated_at)"),
+      missingJob.updated_at)
+    await clickRegenerate()
+    await evaluate("document.querySelector('.action-confirm .confirm-yes').click()")
+    await wait(() => evaluate(`window.msgx.call('status.read').then(s=>s.health.summary_schedule.failures.some(j=>j.start_date===${JSON.stringify(missingJob.start_date)} && j.state==='pending'))`),
+      '确认后未按所选日期进入待生成队列')
     await evaluate("document.querySelector('[data-page=logs]').click()")
     await wait(() => evaluate("document.querySelector('.status-console .log')?.textContent.includes('模拟')"), '验收日志未加载')
     await wait(() => evaluate(atEnd), '打开日志时应定位到最后一屏')

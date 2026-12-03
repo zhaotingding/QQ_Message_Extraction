@@ -149,6 +149,21 @@ with patch("msgx.gui.messagebox.askyesno", return_value=True), \
         "kind": "daily", "start_date": "2026-10-03", "end_date": "2026-10-04", "updated_at": 100, "confirmed": True})
 app._dispatch_event("summary_retry_done", (app.proc, {"ok": True, "state": "pending"}))
 check("队列确认不冒充生成成功", "队列" in app.status.get() and not app._summary_retry_busy)
+_missing_job = {**app._summary_retry_jobs[0], "recovery_action": "missing"}
+app._apply_summary_retry_jobs([_missing_job])
+check("已确认响应丢失分别提供查询与重新生成", app.btn_summary_retry.cget("text") == "查询原结果"
+      and bool(app.btn_summary_regenerate.winfo_manager()))
+with patch("msgx.gui.messagebox.askyesno", return_value=False), patch("threading.Thread") as _thread:
+    app.retry_summary(regenerate=True)
+    check("取消重新生成保留原任务", not _thread.called and not app._summary_retry_busy)
+with patch("msgx.gui.messagebox.askyesno", return_value=True), \
+        patch("msgx.local_client.urllib.request.build_opener", return_value=_retry_opener), \
+        patch("threading.Thread", side_effect=lambda target, daemon: SimpleNamespace(start=target)):
+    app.retry_summary(regenerate=True)
+    _missing_request = _retry_opener.open.call_args.args[0]
+    check("重新生成使用独立端点并绑定同一失败版本", _missing_request.full_url.endswith("/summary/regenerate")
+          and json.loads(_missing_request.data)["updated_at"] == _missing_job["updated_at"])
+app._dispatch_event("summary_retry_done", (app.proc, {"ok": True, "state": "pending"}))
 app._apply_summary_retry_jobs([])
 check("无失败任务隐藏补生成行", not app.summary_retry_row.winfo_manager())
 app.service.proc = _retry_proc

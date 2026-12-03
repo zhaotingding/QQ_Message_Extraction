@@ -26,6 +26,10 @@ class APIRequestRejected(RuntimeError):
     """服务端拒绝了请求；媒体后台也不能按临时网络故障自动重发。"""
 
 
+class BackgroundResponseNotFound(APIRequestRejected):
+    """查询已接受的响应时，服务端明确表示该响应不存在。"""
+
+
 class CredentialNotSubmitted(APIRequestRejected):
     """本地凭据缺失或这把密钥已被明确拒绝，本次没有提交请求。"""
 
@@ -790,7 +794,11 @@ class LLM:
                 raise BackgroundResponsePending("后台摘要仍在生成，稍后继续取回同一响应；不会重新提交消息")
             if data:
                 await asyncio.sleep(5)
-            data = await self._retrieve_response(response_id)
+            try:
+                data = await self._retrieve_response(response_id)
+            except BackgroundResponseNotFound:
+                self.store.mark_response_missing(key, response_id)
+                raise
 
     async def _retrieve_response(self, response_id: str) -> dict:
         used_key = self._request_key()
@@ -805,7 +813,14 @@ class LLM:
                     raise self._authentication_failure(await response.text(), response.headers, used_key)
                 if response.status in RETRY_STATUS:
                     raise BackgroundResponsePending(f"后台结果查询暂不可用（HTTP {response.status}），稍后继续取回同一响应")
-                raise APIRequestRejected(_http_error(response.status, await response.text(), response.headers))
+                body = await response.text()
+                if response.status == 404:
+                    error = _error_object(body)
+                    quoted_id = rf"""['"`]{re.escape(response_id)}['"`]"""
+                    missing = rf"(?:(?i:response with id) {quoted_id} (?i:(?:was )?not found)|(?i:no response found with id) {quoted_id})(?:\.(?:\s|$)|$)"
+                    if error.get("code") == "response_not_found" or re.match(missing, str(error.get("message", "")).strip()):
+                        raise BackgroundResponseNotFound(_http_error(404, body, response.headers, "当前档案找不到原后台响应"))
+                raise APIRequestRejected(_http_error(response.status, body, response.headers))
         except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, asyncio.TimeoutError,
                 ValueError, UnicodeError):
             raise BackgroundResponsePending("后台结果查询连接中断，稍后继续取回同一响应；不会重新提交消息") from None

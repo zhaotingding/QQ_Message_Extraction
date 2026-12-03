@@ -395,9 +395,14 @@ class Desktop:
             return self.stop()
         if action in ("status.relogin", "status.restart"):
             return self.login(action, p)
-        if action == "status.retrySummary":
+        if action in ("status.retrySummary", "status.regenerateSummary"):
             body = {key: p[key] for key in ("kind", "start_date", "end_date", "updated_at")}
-            return self.request("/summary/retry", method="POST", payload={**body, "confirmed": True})
+            if action == "status.regenerateSummary":
+                if p.get("confirmed") is not True:
+                    raise ValueError("请先确认重新生成可能再次计费")
+                return self.request("/summary/regenerate", method="POST", payload={**body, "confirmed": True})
+            return self.request("/summary/retry", method="POST", payload={
+                **body, "confirmed": True, "retrieve_only": p.get("retrieve_only") is True})
         if action == "status.billing":
             return self.request("/billing", timeout=90)
         if action == "status.openBilling":

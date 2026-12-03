@@ -380,7 +380,7 @@ async def _prompt_action(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, **result})
 
 
-async def _summary_retry(request: web.Request) -> web.Response:
+async def _summary_retry(request: web.Request, *, regenerate: bool = False) -> web.Response:
     # GUI 本机 JSON 请求；拒绝浏览器跨站请求，避免意外触发收费补生成。
     if request.remote not in ("127.0.0.1", "::1") or request.headers.get("Origin") or not _auth_ok(request):
         return web.json_response({"ok": False, "error": "仅允许本机授权操作"}, status=403)
@@ -388,12 +388,20 @@ async def _summary_retry(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "需要 JSON 请求"}, status=400)
     try:
         body = await request.json()
+        retrieve_only = body.get("retrieve_only", False)
+        if type(retrieve_only) is not bool or (regenerate and retrieve_only):
+            raise ValueError("不一致的摘要恢复操作")
         result = request.app["pipe"].retry_summary_job(
             str(body["kind"]), str(body["start_date"]), str(body["end_date"]),
-            confirmed=body.get("confirmed") is True, revision=float(body["updated_at"]))
+            confirmed=body.get("confirmed") is True, revision=float(body["updated_at"]),
+            mode="regenerate" if regenerate else "retrieve" if retrieve_only else "retry")
     except (KeyError, ValueError, TypeError, AttributeError):
         return web.json_response({"ok": False, "error": "未确认或任务状态已变化，请刷新后重新确认"}, status=409)
     return web.json_response(result)
+
+
+async def _summary_regenerate(request: web.Request) -> web.Response:
+    return await _summary_retry(request, regenerate=True)
 
 
 def build_app(cfg: dict, pipeline) -> web.Application:
@@ -415,6 +423,7 @@ def build_app(cfg: dict, pipeline) -> web.Application:
     app.router.add_post("/summary/now", _summary_now)
     app.router.add_get("/summary/days", _summary_days)
     app.router.add_post("/summary/retry", _summary_retry)
+    app.router.add_post("/summary/regenerate", _summary_regenerate)
     app.router.add_get("/prompt-evolution", _prompt_status)
     app.router.add_post("/topics/update", _topic_update)
     app.router.add_post(r"/prompt-evolution/{action:update|restore}", _prompt_action)

@@ -25,6 +25,18 @@ def seed(root: Path) -> dict:
         today = datetime.now(BEIJING).date()
         store.save_summary_job("daily", today.isoformat(), (today + timedelta(days=1)).isoformat(),
                                "blocked", now=now, attempts=1, error="HTTP 401 code=invalid_api_key 隔离请求失败示例")
+        # 两种真实界面状态：旧记录只有通用 404，新记录已核对具体响应。材料与凭据均为合成。
+        for offset, verified in ((72, False), (73, True)):
+            day = today - timedelta(days=offset)
+            key = ("daily", day.isoformat(), (day + timedelta(days=1)).isoformat())
+            ident = f"resp_offline_{offset}"
+            store.start_summary_request(key, {"signature":"isolated", "active_api_profile":"test",
+                "api":{"model":"test", "base_url":"https://fixture.invalid/v1"}, "summary":{},
+                "report_info":{"prepared":{"blocks":[["隔离材料", []]]}}}, now-10)
+            store.update_summary_request(key, response_id=ident, request_id=f"req_offline_{offset}")
+            if verified:
+                store.mark_response_missing(key, ident)
+            store.save_summary_job(*key, "blocked", now=now-1, error="HTTP 404：API 请求未成功")
         for offset in (65, 66):
             start = today - timedelta(days=offset)
             store.save_summary_job("daily", start.isoformat(), (start + timedelta(days=1)).isoformat(),

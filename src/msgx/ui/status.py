@@ -133,6 +133,9 @@ class StatusPage:
         self.cb_summary_retry.pack(side="left", fill="x", expand=True, padx=6)
         self.btn_summary_retry = ttk.Button(self.summary_retry_row, text="确认补生成", command=self.retry_summary)
         self.btn_summary_retry.pack(side="right")
+        self.btn_summary_regenerate = ttk.Button(self.summary_retry_row, text="重新生成",
+                                                command=lambda: self.retry_summary(regenerate=True))
+        self.cb_summary_retry.bind("<<ComboboxSelected>>", lambda _: self._set_recovery_buttons())
         def resize_summary(event) -> None:
             for label in automatic.winfo_children():
                 if isinstance(label, ttk.Label):
@@ -193,23 +196,39 @@ class StatusPage:
         else:
             self.cb_summary_retry.set("")
             self.summary_retry_row.pack_forget()
-        self.btn_summary_retry.configure(state="disabled" if self._summary_retry_busy else "normal")
+        self._set_recovery_buttons()
+
+    def _set_recovery_buttons(self) -> None:
+        index = self.cb_summary_retry.current()
+        job = self._summary_retry_jobs[index] if 0 <= index < len(self._summary_retry_jobs) else {}
+        action = job.get("recovery_action")
+        state = "disabled" if self._summary_retry_busy else "normal"
+        self.btn_summary_retry.configure(text="查询原结果" if action in ("missing", "retrieve") else "确认补生成", state=state)
+        if action == "missing":
+            self.btn_summary_regenerate.configure(state=state, text="重新生成（可能再次计费）")
+            self.btn_summary_regenerate.pack(side="right")
+        else:
+            self.btn_summary_regenerate.pack_forget()
 
 
-    def retry_summary(self) -> None:
+    def retry_summary(self, *, regenerate: bool = False) -> None:
         index = self.cb_summary_retry.current()
         if self._summary_retry_busy or self.proc is None or not 0 <= index < len(self._summary_retry_jobs):
             self.status.set("正在提交，请稍候…" if self._summary_retry_busy else "请先启动服务并选择需要补生成的摘要")
             return
         job = dict(self._summary_retry_jobs[index])
-        if not messagebox.askyesno("确认补生成", f"补生成 {job['start_date']} — {job['end_date']} 的摘要？\n\n"
-                "此前请求可能已经计费，重新生成可能重复收费。程序会先检查已有成稿；缺失时才重新请求模型。\n"
-                "完成后将自动继续依赖它的周报、月报。", parent=self.root):
+        retrieve_only = not regenerate and job.get("recovery_action") in ("retrieve", "missing")
+        if regenerate and job.get("recovery_action") != "missing":
+            return
+        title = "重新生成摘要" if regenerate else "确认补生成"
+        note = ("将使用原任务保存的材料和模型档案发起新请求。原请求费用未知，本次可能再次计费。"
+                if regenerate else "此前请求可能已经计费，重新生成可能重复收费。已有成稿会优先复用。")
+        if not retrieve_only and not messagebox.askyesno(title, f"{job['start_date']} — {job['end_date']}\n\n{note}", parent=self.root):
             self.status.set("已取消补生成，未提交请求")
             return
         self._summary_retry_busy = True
-        self.btn_summary_retry.configure(state="disabled")
-        self.status.set("正在提交补生成确认…")
+        self._set_recovery_buttons()
+        self.status.set("正在查询原结果…" if retrieve_only else "正在提交补生成确认…")
         proc = self.proc
         def work() -> None:
             port = int(self.cfg["onebot"]["http_port"])
@@ -217,7 +236,9 @@ class StatusPage:
             payload = {key: job[key] for key in ("kind", "start_date", "end_date", "updated_at")}
             payload["confirmed"] = True
             try:
-                result = request_json(port, "/summary/retry", method="POST", payload=payload,
+                if retrieve_only:
+                    payload["retrieve_only"] = True
+                result = request_json(port, "/summary/regenerate" if regenerate else "/summary/retry", method="POST", payload=payload,
                                       timeout=10, token=token or "")
             except urllib.error.HTTPError as exc:
                 result = {"ok": False, "error": f"HTTP {exc.code}，请等待状态刷新后重新确认"}
