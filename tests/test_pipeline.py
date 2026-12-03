@@ -52,7 +52,7 @@ async def main() -> None:
                 check("本人退群通知触发成员列表核对", refresh.call_count == 1)
             check("启动只创建统一自动周期摘要任务",
                   {task.get_name() for task in pipe._tasks} ==
-                  {"ingest", "media", "image-analysis", "prune", "billing", "watchdog", "summary-schedule"})
+                  {"ingest", "media", "image-analysis", "prune", "protocol-log", "billing", "watchdog", "summary-schedule"})
             for mid, message in enumerate([
                 [{"type": "at", "data": {"qq": "all"}}, {"type": "text", "data": {"text": "紧急通知"}}],
                 "[CQ:at,qq=all]紧急通知",

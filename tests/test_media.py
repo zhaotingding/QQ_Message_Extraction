@@ -118,19 +118,19 @@ print("\n=== requeue_failed_media ===")
 from msgx.store import Store  # noqa: E402
 from msgx.models import Msg  # noqa: E402
 
-tmp = tempfile.mkdtemp()
-st = Store(os.path.join(tmp, "t.db"))
-parent = st.insert_message(Msg(msg_id="m1", group_id="g1", ts=1,
-                               image_urls=["https://example.invalid/image"]))
-child_id = st.conn.execute("SELECT id FROM message_images WHERE message_row=?", (parent,)).fetchone()[0]
-st.set_image_result(child_id, media_state="failed")
-n = st.requeue_failed_media()
-row = st.conn.execute("SELECT media_state FROM messages WHERE msg_id='m1'").fetchone()
-check("failed 图片被重新入队", n == 1)
-check("父子状态恢复为 pending", row["media_state"] == "pending"
-      and st.get_image(child_id)["media_state"] == "pending")
-check("重复调用不产生副作用", st.requeue_failed_media() == 0)
-st.close()
+with tempfile.TemporaryDirectory() as tmp:
+    st = Store(os.path.join(tmp, "t.db"))
+    parent = st.insert_message(Msg(msg_id="m1", group_id="g1", ts=1,
+                                   image_urls=["https://example.invalid/image"]))
+    child_id = st.conn.execute("SELECT id FROM message_images WHERE message_row=?", (parent,)).fetchone()[0]
+    st.set_image_result(child_id, media_state="failed")
+    n = st.requeue_failed_media()
+    row = st.conn.execute("SELECT media_state FROM messages WHERE msg_id='m1'").fetchone()
+    check("failed 图片被重新入队", n == 1)
+    check("父子状态恢复为 pending", row["media_state"] == "pending"
+          and st.get_image(child_id)["media_state"] == "pending")
+    check("重复调用不产生副作用", st.requeue_failed_media() == 0)
+    st.close()
 
 print("\n=== 旧消息图片迁移 ===")
 with tempfile.TemporaryDirectory() as directory:

@@ -176,7 +176,7 @@ class GroupActivityTests(ActivityFixture, unittest.TestCase):
         self.activity()
         self.store.conn.set_trace_callback(None)
         self.assertEqual(len(statements), 2)  # 榜单一次、所选单群趋势一次，不按每群重复扫描。
-        self.assertTrue(statements[0].startswith("WITH known_groups"))
+        self.assertIn("known_groups", statements[0])
         self.assertEqual(self.store.conn.total_changes, before)
 
     def test_watch_selection_and_current_account_hide_other_groups(self):

@@ -89,6 +89,7 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
             asyncio.create_task(self._media_loop(), name="media"),
             asyncio.create_task(self._image_analysis_loop(), name="image-analysis"),
             asyncio.create_task(self._prune_loop(), name="prune"),
+            asyncio.create_task(self._protocol_log_loop(), name="protocol-log"),
             asyncio.create_task(self._billing_loop(), name="billing"),
             asyncio.create_task(self._watchdog_loop(), name="watchdog"),
             asyncio.create_task(self._summary_loop(), name="summary-schedule"),
@@ -227,11 +228,12 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
         while not self._stop.is_set():
             try:
                 await asyncio.sleep(6 * 3600)
-                r = self.store.prune(
+                count, paths = self.store.prune_records(
                     int(self.cfg["retention"]["keep_days_raw"]),
                     int(self.cfg["retention"]["keep_days_media"]),
                 )
-                log.info("清理完成: %s", r)
+                removed = await asyncio.to_thread(self.store.remove_expired_files, paths)
+                log.info("清理完成: %s", {"messages_deleted": count, "media_files_deleted": removed})
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001

@@ -47,7 +47,6 @@ class ProtocolSession:
 
     def note_ws_online(self, ws, online: bool) -> None:
         self.ws_online[ws] = online
-        self._protocol_checked = 0.0
 
     def unregister_ws(self, ws) -> str:
         """移除一条连接不会抹掉同 IP 的其它连接，返回真实关闭原因。"""
@@ -72,7 +71,6 @@ class ProtocolSession:
         self.ws_online = {}
         self.ws_addresses = {}
         self._closing_ws = False
-        self._protocol_checked = 0.0
         self._protocol_failure = {}
         self.ws_conns = set()
         self._action_futs = {}
@@ -163,7 +161,6 @@ class ProtocolSession:
 
     def on_peer_connected(self, connection=None) -> None:
         self.ws_connected_at = time.time()
-        self._protocol_checked = 0.0
         self._protocol_failure = {}
         t = self._peer_watch
         if t is not None and not t.done():
@@ -193,7 +190,6 @@ class ProtocolSession:
         if self._stop.is_set() or self._closing_ws or self.ws_conns:
             return
         self.ws_disconnected_at = time.time()
-        self._protocol_checked = 0.0
         if self._peer_watch is not None and not self._peer_watch.done():
             self._peer_watch.cancel()
 
@@ -213,16 +209,27 @@ class ProtocolSession:
         self._peer_watch = asyncio.create_task(_watch())
 
 
+    async def _refresh_protocol_failure(self):
+        since = self.ws_connected_at
+        if not any(not ws.closed and self.ws_online.get(ws) is not False for ws in self.ws_conns):
+            failure = await asyncio.to_thread(napcat.login_failure, self.cfg, since)
+            if since == self.ws_connected_at:
+                self._protocol_failure = failure
+
+    async def _protocol_log_loop(self):
+        while not self._stop.is_set():
+            try:
+                await self._refresh_protocol_failure()
+            except OSError as exc:
+                log.warning("无法读取协议端登录记录：%s", exc)
+            await asyncio.sleep(5)
+
     def protocol_status(self) -> dict:
         live = [ws for ws in self.ws_conns if not ws.closed]
         if live and any(self.ws_online.get(ws) is not False for ws in live):
             if self._receive_warning:
                 return dict(self._receive_warning)
             return {"state": "connected", "message": "协议端已连接", "since": self.ws_connected_at}
-        now = time.monotonic()
-        if not self._protocol_checked or now - self._protocol_checked >= 5:
-            self._protocol_failure = napcat.login_failure(self.cfg, self.ws_connected_at)
-            self._protocol_checked = now
         if self._protocol_failure:
             return dict(self._protocol_failure)
         if live:

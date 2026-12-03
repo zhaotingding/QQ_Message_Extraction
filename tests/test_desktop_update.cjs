@@ -55,6 +55,17 @@ test('发现正式版后等待用户下载，校验结束后才请求安全关�
   assert.equal(effects.at(-1), 'restore')
 })
 
+test('已安装 1.10.0 时拒绝 1.2.0 并接受 2.0.0', async () => {
+  const deps = createRequire(join(__dirname, '../desktop/package.json'))
+  const { AppUpdater } = deps('electron-updater/out/AppUpdater')
+  const { updater } = setup()
+  Object.assign(updater, { currentVersion: '1.10.0',
+    isUpdateSupported: () => true, isUserWithinRollout: () => true })
+  const available = version => AppUpdater.prototype.isUpdateAvailable.call(updater, {version})
+  assert.equal(await available('1.2.0'), false)
+  assert.equal(await available('2.0.0'), true)
+})
+
 test('下载校验失败不停止应用或启动安装程序', async () => {
   const { effects, manager, downloaded } = setup()
   await manager.check()

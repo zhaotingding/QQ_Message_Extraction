@@ -136,11 +136,10 @@ class UsageStore:
     def api_call_sources(self, call_id: int) -> dict:
         row = self.conn.execute("SELECT source_ids FROM api_calls WHERE id=?", (call_id,)).fetchone()
         ids = json.loads(row[0]) if row else []
-        items = []
-        for rid in ids[:100]:
-            msg = self.get_message(rid)
-            if msg:
-                items.append({key: msg[key] for key in ("id", "msg_id", "group_id", "sender_name", "text")})
+        found = {str(msg["id"]): dict(msg) for msg in self.conn.execute(
+            "SELECT id,msg_id,group_id,sender_name,text FROM messages WHERE id IN"
+            " (SELECT value FROM json_each(?))", (json.dumps(ids[:100]),))}
+        items = [found[str(rid)] for rid in ids[:100] if str(rid) in found]
         return {"items": items, "total": len(ids), "shown_limit": 100}
 
     def add_usage(

@@ -5,6 +5,24 @@ const path = require('node:path')
 const net = require('node:net')
 const { spawn, execFileSync } = require('node:child_process')
 
+const os = require('node:os')
+const { readdirSync, existsSync } = require('node:fs')
+const { spawnSync } = require('node:child_process')
+const [major, minor] = process.versions.node.split('.').map(Number)
+if (major < 22 || (major === 22 && minor < 12)) {
+  const nvm = process.env.NVM_HOME || path.join(process.env.LOCALAPPDATA || '', 'nvm')
+  const candidates = existsSync(nvm) ? readdirSync(nvm).filter(v => /^v\d+\.\d+\.\d+$/.test(v))
+    .sort((a, b) => b.localeCompare(a, 'en', { numeric: true })) : []
+  const selected = candidates.find(v => {
+    const [m, n] = v.slice(1).split('.').map(Number)
+    return (m > 22 || (m === 22 && n >= 12)) && existsSync(path.join(nvm, v, 'node.exe'))
+  })
+  if (!selected) throw new Error('Electron 验收需要 Node.js 22.12 或以上版本。')
+  const child = spawnSync(path.join(nvm, selected, 'node.exe'), [...process.execArgv, ...process.argv.slice(1)], { stdio: 'inherit' })
+  if (child.error) throw child.error
+  process.exit(child.status ?? 1)
+}
+
 const root = path.resolve(__dirname, '..')
 const desktop = path.join(root, 'desktop')
 const runtime = path.join(desktop, 'node_modules', 'electron', 'dist', 'msgx-desktop.exe')
@@ -29,13 +47,18 @@ async function wait(check, label, attempts = 160) {
 }
 
 async function run() {
-  const diagnostics = path.join(root, 'data', 'diagnostics')
+  const diagnostics = process.argv.includes('--screenshots') ? path.join(root, 'data', 'diagnostics') : os.tmpdir()
   await fs.mkdir(diagnostics, { recursive: true })
   const isolated = await fs.mkdtemp(path.join(diagnostics, 'electron-smoke-'))
+  let passed = false
   const env = { ...process.env, MSGX_ROOT: isolated, MSGX_DESKTOP_PYTHON: python,
     PYTHONPATH: path.join(root, 'src'), PYTHONUTF8: '1', PYTHONNOUSERSITE: '1',
     DEEPSEEK_API_KEY: '', OPENAI_API_KEY: '' }
-  delete env.ELECTRON_RUN_AS_NODE
+  console.log('隔离验收目录：' + isolated)
+  for (const key of Object.keys(env)) {
+    if (/(_API_KEY|_ACCESS_TOKEN|_ADMIN_KEY|_PROXY)$/i.test(key) || ['MSGX_PREFS','MSGX_CONFIG','MSGX_PROGRAM_RESOURCES','ELECTRON_RUN_AS_NODE'].includes(key)) delete env[key]
+  }
+  env.NO_PROXY = '127.0.0.1,localhost'
   execFileSync(python, ['-s', path.join(__dirname, 'electron_reader_fixture.py'), isolated], { env, stdio: 'inherit' })
   const serviceLog = path.join(isolated, 'data', 'logs', 'service.log')
   const napcatLog = path.join(isolated, 'data', 'logs', 'napcat.log')
@@ -134,6 +157,8 @@ async function run() {
       await fs.writeFile(path.join(isolated, filename), Buffer.from(shot.result.data, 'base64'))
     }
     await wait(() => evaluate("document.querySelectorAll('#navigation button').length === 6"), '主导航未构建')
+    assert.equal(await evaluate("fetch('msgx://app/missing/page.html').then(r=>r.status)"), 404)
+    assert.equal(await evaluate("window.msgx.call('settings.api.import', {path:'unselected.yaml'}).then(()=>false,()=>true)"), true)
     const checkReader = () => require('./electron_reader_smoke.cjs')(
       evaluate, capture, frameValue, text => send('Input.insertText', {text}))
     if (process.argv.includes('--reader-only') || process.argv.includes('--groups-only')) {
@@ -146,6 +171,7 @@ async function run() {
       await wait(() => evaluate("window.msgx.call('status.read').then(s=>!s.serviceRunning)"), '隔离服务未退出')
       void send('Page.close')
       await Promise.race([exited, pause(5000).then(() => { if (gui.exitCode == null) throw Error('专项验收窗口未退出') })])
+      passed = true
       return
     }
     assert.equal(await evaluate("window.msgx.call('desktop.update.status').then(s => s.phase)"), 'unavailable')
@@ -263,7 +289,7 @@ async function run() {
         ![...log.querySelectorAll('[data-tone]')].some(s => s.textContent.includes('正文中含有'))
     })()`), '日志蓝绿红状态与正文边界不正确')
     assert.deepEqual(await evaluate("[...document.querySelector('select[aria-label=日志来源]').options].map(o => o.text)"),
-      ['服务日志', '协议端日志'])
+      ['服务日志', '协议端日志', '服务原始输出'])
     const selectLog = source => evaluate(`(() => {
       const selector = document.querySelector('select[aria-label=日志来源]')
       selector.value = '${source}'
@@ -368,6 +394,7 @@ async function run() {
     console.log('运行状态提示灯白、绿、红、白切换通过')
     void send('Page.close')
     await Promise.race([exited, pause(5000).then(() => { if (gui.exitCode == null) throw new Error('窗口未退出') })])
+    passed = true
     console.log('隔离接收进程已停止，窗口已退出：' + isolated)
   } finally {
     protocol?.close()
@@ -376,7 +403,14 @@ async function run() {
       gui.kill()
     }
     socket?.close()
+    if (passed && !process.argv.includes('--screenshots') && path.dirname(isolated) === diagnostics) {
+      await fs.rm(isolated, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 })
+    }
   }
 }
 
-run().catch(error => { console.error(error); process.exitCode = 1 })
+run().then(() => {
+  if (!process.argv.some(flag => flag === '--reader-only' || flag === '--groups-only')) {
+    execFileSync(process.execPath, [...process.execArgv, __filename, ...process.argv.slice(2), '--groups-only'], { stdio: 'inherit' })
+  }
+}).catch(error => { console.error(error); process.exitCode = 1 })

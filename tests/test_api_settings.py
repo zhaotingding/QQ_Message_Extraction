@@ -57,7 +57,8 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.cfg = api_settings.apply(copy.deepcopy(DEFAULTS), {**api_settings.DEFAULTS, "service_tier": "default"})
-        self.cfg["app"]["db_path"] = str(Path(self.tmp.name) / "test.db")
+        root = Path(self.tmp.name)
+        self.cfg["app"].update(db_path=str(root / "test.db"), media_dir=str(root / "media"), report_dir=str(root / "reports"))
         self.store = Store(self.cfg["app"]["db_path"])
         self.llm = LLM(self.cfg, self.store)
         self.llm.configure(KEY)

@@ -8,13 +8,12 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from msgx.group_actions import GroupActions
 from msgx.models import Msg
-from msgx.onebot import _group_operation, _group_operation_status
+from msgx.onebot import build_app
 from msgx.protocol_session import ActionRejected, ProtocolSession
 from msgx.pipeline import Pipeline
 from msgx.store import Store
@@ -467,36 +466,33 @@ class GroupActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.external_calls(), [])
 
     async def test_local_http_requires_auth_and_second_confirmation(self):
-        app = web.Application()
-        app["cfg"], app["pipe"] = {"onebot": {"access_token": "test-token"}}, self.pipe
-        app.router.add_post("/groups/{operation:preview|confirm|cancel}", _group_operation)
-        app.router.add_get("/groups/status", _group_operation_status)
+        app = build_app({"onebot": {"access_token": "test-token"}}, self.pipe)
         client = TestClient(TestServer(app))
         await client.start_server()
         self.addAsyncCleanup(client.close)
         body = {"kind": "broadcast", "text": "本机模拟", "account": "100", "watch_groups": ["11", "22"]}
-        response = await client.post("/groups/preview", json=body)
+        response = await client.post("/groups/operations/preview", json=body)
         self.assertEqual(response.status, 403)
         headers = {"Authorization": "Bearer test-token"}
-        response = await client.post("/groups/preview", json=body, headers={**headers, "Origin": "https://example.test"})
+        response = await client.post("/groups/operations/preview", json=body, headers={**headers, "Origin": "https://example.test"})
         self.assertEqual(response.status, 403)
-        response = await client.post("/groups/preview", json=body, headers=headers)
+        response = await client.post("/groups/operations/preview", json=body, headers=headers)
         preview = (await response.json())["result"]
         self.assertEqual(self.external_calls(), [])
-        response = await client.post("/groups/confirm", json={"token": preview["token"]}, headers=headers)
+        response = await client.post("/groups/operations/confirm", json={"token": preview["token"]}, headers=headers)
         self.assertEqual(response.status, 409)
-        response = await client.post("/groups/confirm", json={"token": preview["token"], "confirmed": True}, headers=headers)
+        response = await client.post("/groups/operations/confirm", json={"token": preview["token"], "confirmed": True}, headers=headers)
         self.assertEqual(response.status, 409, "没勾选任何群时不得发送")
         self.assertEqual(self.external_calls(), [])
-        response = await client.post("/groups/preview", json=body, headers=headers)
+        response = await client.post("/groups/operations/preview", json=body, headers=headers)
         preview = (await response.json())["result"]
-        response = await client.post("/groups/confirm",
+        response = await client.post("/groups/operations/confirm",
                                      json={"token": preview["token"], "confirmed": True, "groups": ["22"]},
                                      headers=headers)
         self.assertEqual(response.status, 200)
         await self.actions.task
         self.assertEqual([params["group_id"] for _, params in self.external_calls()], [22], "只发勾选的群")
-        response = await client.get("/groups/status", headers=headers)
+        response = await client.get("/groups/operations/status", headers=headers)
         self.assertEqual((await response.json())["result"]["state"], "completed")
 
 

@@ -169,7 +169,7 @@ class MediaWorker:
                 texts.extend(str(t) for t in txts)
         return "\n".join(t for t in texts if t.strip()).strip()
 
-    async def _fetch_complete(self, url: str, cap: int) -> bytes | None:
+    async def _fetch_complete(self, url: str, cap: int) -> DownloadedImage | None:
         """下载并校验完整性：整包读回 + Pillow 可解码，坏数据返回 None、绝不落盘。
 
         重试策略：网络异常、解不开 → 重试一次（瞬时故障）；HTTP 错误、超过
@@ -186,10 +186,11 @@ class MediaWorker:
             except Exception as e:  # noqa: BLE001
                 log.warning("图片下载异常（%s）: %s", again, e)
                 continue
-            if not _decodable(data):
+            image = await asyncio.to_thread(self._save_download, data)
+            if image is None:
                 log.warning("图片无法解码（%s）", again)
                 continue
-            return data
+            return image
         return None
 
     async def _download(self, url: str) -> DownloadedImage | None:
@@ -199,14 +200,18 @@ class MediaWorker:
             from urllib.request import url2pathname
 
             p = Path(url2pathname(unquote(urlparse(url).path)))
-            if not p.exists():
-                log.debug("本地文件不存在: %s", p)
-                return None
-            return DownloadedImage(p, hashlib.sha256(p.read_bytes()).hexdigest()[:32])
-        data = await self._fetch_complete(url, cap)
-        if data is None:
-            return None
+            return await asyncio.to_thread(self._local_image, p)
+        return await self._fetch_complete(url, cap)
 
+    @staticmethod
+    def _local_image(p):
+        if not p.is_file():
+            return None
+        return DownloadedImage(p, hashlib.sha256(p.read_bytes()).hexdigest()[:32])
+
+    def _save_download(self, data):
+        if not _decodable(data):
+            return None
         sha = hashlib.sha256(data).hexdigest()[:32]
         day = time.strftime("%Y%m%d")
         d = self.media_dir / day

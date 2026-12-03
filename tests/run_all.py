@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 import sys
 from pathlib import Path
 
@@ -48,6 +49,7 @@ SUITES = [
     ("摘要朗读：分段、调度与引擎降级", "test_tts.py"),
     ("摘要朗读界面：按钮、高亮与切文停读", "test_reader_voice_gui.py"),
     ("自动周期任务与失败恢复", "test_period_scheduler.py"),
+    ("安装组件与账号配置", "test_managed_napcat.py"),
     ("媒体校验", "test_media.py"),
     ("群列表属主", "test_groups.py"),
     ("当日群活跃度与群筛选", "test_group_activity.py"),
@@ -71,19 +73,24 @@ SUITES = [
 def main() -> int:
     try:
         conda_runtime.require_environment()
-        prefix = conda_runtime.command()  # 每组测试显式进入同一个项目 Conda 环境。
     except RuntimeError as exc:
         print(str(exc))
         return 1
 
-    env = os.environ.copy()
+    env = {k: v for k, v in os.environ.items() if k.upper() not in {
+        "MSGX_ROOT", "MSGX_PREFS", "MSGX_CONFIG", "MSGX_PROGRAM_RESOURCES", "MSGX_TEST_CREDENTIALS",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_ADMIN_KEY",
+        "ONEBOT_ACCESS_TOKEN"} and not k.upper().endswith(("_API_KEY", "_ACCESS_TOKEN"))}
+    env["NO_PROXY"] = "127.0.0.1,localhost"
     env.update(MSGX_CONDA_ENV=conda_runtime.environment_name(), PYTHONNOUSERSITE="1", PYTHONPATH=str(PROJ / "src"))
     results: list[tuple[str, int]] = []
     for title, script in SUITES:
         print("=" * 62)
         print(f"  {title}  ({script})")
         print("=" * 62)
-        r = subprocess.run([*prefix, str(HERE / script)], cwd=str(PROJ), env=env)
+        with tempfile.TemporaryDirectory(prefix="msgx-regression-") as isolated:
+            r = subprocess.run([sys.executable, "-s", str(HERE / script)], cwd=PROJ,
+                               env={**env, "MSGX_ROOT": isolated})
         results.append((title, r.returncode))
         print()
 

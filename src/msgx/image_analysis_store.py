@@ -126,4 +126,4 @@ class ImageAnalysisStore:
             "SELECT i.vision_text FROM message_images i JOIN messages m ON m.id=i.message_row"
             " JOIN messages current ON current.id=? WHERE i.media_hash=? AND i.vision_state='ok'"
             " AND i.vision_text<>'' AND m.group_id=current.group_id AND m.text=current.text"
-            " AND ABS(m.ts-current.ts)<=180 LIMIT 1", (message_row, digest)).fetchone() if digest else None
+            " AND m.ts BETWEEN current.ts-180 AND current.ts+180 LIMIT 1", (message_row, digest)).fetchone() if digest else None

@@ -14,6 +14,46 @@ from msgx.store import Store
 
 
 class MessageListView(unittest.TestCase):
+    def test_bridge_remembers_only_an_accepted_broadcast(self):
+        import threading
+        from unittest.mock import Mock
+        from msgx import prefs
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = SimpleNamespace(prefs_file=Path(tmp) / "settings.yaml", prefs_lock=threading.Lock(),
+                                  cfg={"napcat": {"account": "100"}, "watch": {"groups": ["22", "11"]}},
+                                  request=Mock(return_value={}))
+            messages_api.handle(ctx, "messages.group-preview", {"kind": "broadcast", "text": "隔离预览", "interval_seconds": 30})
+            ctx.request.assert_called_once_with("/groups/operations/preview", method="POST", timeout=35, payload={
+                "kind": "broadcast", "account": "100", "watch_groups": ["11", "22"], "text": "隔离预览", "interval_seconds": 30})
+            confirm = {"token": "fixture", "confirmed": True, "groups": ["22"]}
+            messages_api.handle(ctx, "messages.group-confirm", confirm)
+            self.assertFalse(prefs.load(ctx.prefs_file).get("broadcast_groups"))
+            ctx.request.return_value = {"result": {"kind": "broadcast", "groups": [{"group_id": "22"}]}}
+            messages_api.handle(ctx, "messages.group-confirm", confirm)
+            ctx.request.assert_called_with("/groups/operations/confirm", method="POST", payload=confirm, timeout=35)
+            self.assertEqual(prefs.load(ctx.prefs_file)["broadcast_groups"], ["22"])
+
+    def test_open_image_requires_a_local_image_record(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as tmp, patch.object(messages_api, "open_path") as opened:
+            store = Mock()
+            ctx = SimpleNamespace(read_store=lambda: contextlib.nullcontext(store))
+            image = Path(tmp) / "fixture.png"
+            image.touch()
+            store.get_image.return_value = {"media_path": str(image)}
+            self.assertTrue(messages_api.handle(ctx, "messages.image-open", {"image_id": 1})["ok"])
+            opened.assert_called_once_with(image.resolve())
+            other = image.with_suffix(".txt")
+            other.touch()
+            store.get_image.return_value = {"media_path": str(other)}
+            with self.assertRaisesRegex(ValueError, "扩展名"):
+                messages_api.handle(ctx, "messages.image-open", {"image_id": 1})
+            # 模拟 Windows 网络卷的解析结果，测试不访问任何网络位置。
+            with patch.object(Path, "resolve", return_value=SimpleNamespace(drive=chr(92)*2+"fixture")):
+                with self.assertRaisesRegex(ValueError, "本地原图"):
+                    messages_api.handle(ctx, "messages.image-open", {"image_id": 1})
+            self.assertEqual(opened.call_count, 1)
+
     def test_open_group_from_activity_and_read_archived_account_history(self):
         from msgx.models import Msg
         with tempfile.TemporaryDirectory() as tmp, contextlib.closing(Store(Path(tmp) / "groups.db")) as db:

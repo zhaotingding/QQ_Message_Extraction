@@ -42,17 +42,19 @@ def _annotations(value: list) -> list[dict]:
 
 
 def get_review(conn: sqlite3.Connection, summary_id: int, content: str) -> dict:
-    digest = content_hash(content)
-    result = {"read_state": "unread", "annotations": [], "notes": "", "content_hash": digest}
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='summary_reviews'").fetchone():
-        return result
-    row = conn.execute(
-        "SELECT read_state,annotations,notes FROM summary_reviews WHERE summary_id=? AND content_hash=?",
-        (summary_id, digest),
-    ).fetchone()
-    if row:
-        result.update(read_state=row[0], annotations=_annotations(json.loads(row[1])), notes=row[2])
-    return result
+    return reviews_for_contents(conn, [(summary_id, content)])[summary_id]
+
+
+def reviews_for_contents(conn: sqlite3.Connection, contents) -> dict:
+    reviews = {rid: {"read_state": "unread", "annotations": [], "notes": "", "content_hash": content_hash(content)}
+               for rid, content in contents}
+    if reviews and conn.execute("SELECT 1 FROM sqlite_master WHERE name='summary_reviews' AND type='table'").fetchone():
+        for rid, digest, state, marks, notes in conn.execute(
+                "SELECT summary_id,content_hash,read_state,annotations,notes FROM summary_reviews "
+                "WHERE summary_id IN (SELECT value FROM json_each(?))", (json.dumps(list(reviews)),)):
+            if digest == reviews[rid]["content_hash"]:
+                reviews[rid].update(read_state=state, annotations=_annotations(json.loads(marks)), notes=notes)
+    return reviews
 
 
 def load_review(db_path: str | Path, summary_id: int, content: str) -> dict:

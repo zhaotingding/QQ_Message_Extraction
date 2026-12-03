@@ -357,7 +357,7 @@ class MessageStore:
 
     def find_image_by_hash(self, media_hash: str):
         return self.conn.execute(
-            "SELECT ocr_text FROM message_images WHERE media_hash=? AND media_state='done'"
+            "SELECT ocr_text FROM message_images WHERE media_hash=? AND media_hash<>'' AND media_state='done'"
             " AND ocr_text<>'' LIMIT 1", (media_hash,),
         ).fetchone()
 
@@ -409,7 +409,7 @@ class MessageStore:
     def find_by_hash(self, media_hash: str) -> sqlite3.Row | None:
         return self.conn.execute(
             "SELECT ocr_text, vision_text, media_path, vision_state FROM messages"
-            " WHERE media_hash=? AND media_state='done' LIMIT 1",
+            " WHERE media_hash=? AND media_hash<>'' AND media_state='done' LIMIT 1",
             (media_hash,),
         ).fetchone()
 
@@ -473,9 +473,9 @@ class MessageStore:
                 return []
             self.conn.create_function("keyword_match", 3,
                                       lambda text, ocr, vision: bool(matching_fields(keyword_rules, text, ocr, vision)))
-            keyword_sql = (" AND (keyword_match(m.text,m.ocr_text,m.vision_text) OR EXISTS"
+            keyword_sql = (" AND (keyword_match(m.text,m.ocr_text,m.vision_text) OR (m.has_media=1 AND EXISTS"
                            " (SELECT 1 FROM message_images i WHERE i.message_row=m.id"
-                           " AND keyword_match('',i.ocr_text,i.vision_text)))")
+                           " AND keyword_match('',i.ocr_text,i.vision_text))))")
         sender_sql, sender_params = self._sender_condition("m.")
         # 活动筛选才加入等值条件，使 SQLite 能按群或发送者的时间索引先定位，再取 LIMIT。
         identity_sql = (" AND m.group_id=?" if group_id else "") + (" AND m.sender_id=?" if sender_id else "")
@@ -496,7 +496,7 @@ class MessageStore:
             self.conn.execute(
                 "SELECT m.id, m.group_id, m.sender_name, m.sender_id, m.ts, m.text, m.msg_type,"
                 " CASE WHEN ?<>'' AND m.sender_id=? THEN 'self'"
-                " WHEN ?<>'' AND m.at_all=0 AND (EXISTS(SELECT 1 FROM json_each(m.mentioned_ids) WHERE value=?)"
+                " WHEN ?<>'' AND m.at_all=0 AND ((m.mentioned_ids<>'[]' AND EXISTS(SELECT 1 FROM json_each(m.mentioned_ids) WHERE value=?))"
                 " OR (m.reply_to<>'' AND EXISTS(SELECT 1 FROM messages parent INDEXED BY idx_msg_reply WHERE parent.group_id=m.group_id"
                 " AND parent.msg_id=m.reply_to AND parent.sender_id=? AND parent.ts<=m.ts))) THEN 'reply' ELSE '' END AS relation,"
                 " m.media_state, m.vision_state, m.ocr_text, m.vision_text, m.media_path,"
@@ -562,7 +562,10 @@ class MessageStore:
             scope_params += tuple(watched)
         receipt = " AND EXISTS(SELECT 1 FROM message_receipts r WHERE r.message_row=messages.id AND r.account=?)" if account else ""
         rows = self.conn.execute(
-            "WITH known_groups AS (SELECT id AS group_id FROM groups UNION SELECT group_id FROM messages),"
+            # 用群号索引逐群跳读，同样能找到旧只读库里缺少群目录的历史消息。
+            "WITH RECURSIVE history(gid) AS (SELECT MIN(group_id) FROM messages UNION ALL"
+            " SELECT (SELECT MIN(group_id) FROM messages WHERE group_id>history.gid) FROM history WHERE gid IS NOT NULL),"
+            " known_groups AS (SELECT id AS group_id FROM groups UNION SELECT gid FROM history WHERE gid IS NOT NULL),"
             " today AS (SELECT group_id, SUM(ts>=?) AS count, SUM(ts>=?) AS count3,"
             " SUM(ts>=?) AS count7,COUNT(*) AS count30,MAX(CASE WHEN ts>=? THEN ts ELSE 0 END) AS last_ts FROM messages"
             " WHERE ts>=? AND ts<? AND media_state<>'filtered'"
@@ -600,21 +603,27 @@ class MessageStore:
     def messages_between_all(self, start: int, end: int, limit: int = -1) -> list:
         """窗口内消息按时间升序；逐张图片选择已勾选的语义或 OCR。"""
         sender_sql, sender_params = self._sender_condition()
-        rows = self.conn.execute(
-            "SELECT * FROM messages WHERE ts>? AND ts<=?"
+        rows = list(self.conn.execute(
+            "SELECT id,msg_id,group_id,sender_id,sender_name,ts,msg_type,text,has_media,media_state,"
+            " include_vision,vision_text,ocr_text,received_by,image_urls,media_path,media_hash,vision_state,vision_tries,"
+            " at_me,at_all,reply_to,mentioned_ids FROM messages WHERE ts>? AND ts<=?"
             f" AND {sender_sql}"
             " AND (media_state<>'filtered' OR (include_vision=1 AND (vision_text<>'' OR ocr_text<>'')))"
             " ORDER BY ts ASC,id ASC LIMIT ?", (start, end, *sender_params, limit),
-        )
+        ))
+        images_by_row = {}
+        media_ids = [r["id"] for r in rows if r["has_media"]]
+        for offset in range(0, len(media_ids), 800):
+            batch = media_ids[offset:offset + 800]
+            placeholders = ",".join("?" for _ in batch)
+            for image in self.conn.execute(
+                    "SELECT message_row,id,media_path,ocr_text,vision_text,include_vision FROM message_images"
+                    f" WHERE message_row IN ({placeholders}) ORDER BY message_row,image_index", batch):
+                images_by_row.setdefault(image["message_row"], []).append(image)
         result = []
         for row in rows:
             item = dict(row)
-            if item["has_media"]:
-                images = list(self.conn.execute(
-                    "SELECT id,media_path,ocr_text,vision_text,include_vision FROM message_images"
-                    " WHERE message_row=? ORDER BY image_index", (item["id"],)))
-            else:
-                images = []
+            images = images_by_row.get(item["id"])
             if images:
                 parts = []
                 for image in images:
@@ -669,6 +678,10 @@ class MessageStore:
         return list(self.conn.execute("SELECT * FROM alerts ORDER BY created_at DESC LIMIT ?", (limit,)))
 
     def prune(self, keep_days_raw: int, keep_days_media: int) -> dict:
+        count, paths = self.prune_records(keep_days_raw, keep_days_media)
+        return {"messages_deleted": count, "media_files_deleted": self.remove_expired_files(paths)}
+
+    def prune_records(self, keep_days_raw: int, keep_days_media: int):
         now = int(time.time())
         raw_cut = now - keep_days_raw * 86400
         media_cut = now - keep_days_media * 86400
@@ -687,11 +700,15 @@ class MessageStore:
             retained = {r[0] for r in self.conn.execute("SELECT media_path FROM messages WHERE media_path<>''")}
             retained.update(r[0] for r in self.conn.execute(
                 "SELECT media_path FROM message_images WHERE media_path<>''"))
+        return c1.rowcount, paths - retained
+
+    @staticmethod
+    def remove_expired_files(paths):
         removed = 0
-        for path in paths - retained:
+        for path in paths:
             try:
                 Path(path).unlink(missing_ok=True)
                 removed += 1
             except OSError as exc:
                 logging.getLogger(__name__).warning("清理过期媒体失败 %s：%s", path, exc)
-        return {"messages_deleted": c1.rowcount, "media_files_deleted": removed}
+        return removed

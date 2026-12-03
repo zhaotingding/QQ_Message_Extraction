@@ -98,7 +98,7 @@ class SummaryStore:
 
     def report_history(self, kinds: tuple | list, limit: int = 50) -> list[dict]:
         """阅读页按覆盖窗口读取成稿及批注；不迁移数据库、不重新生成摘要。"""
-        from .summary_review import get_review
+        from .summary_review import reviews_for_contents
 
         if not kinds:
             return []
@@ -107,8 +107,9 @@ class SummaryStore:
             f" FROM summaries WHERE kind IN ({','.join('?' for _ in kinds)})"
             " ORDER BY window_end DESC,window_start DESC,created_at DESC,id DESC LIMIT ?",
             (*kinds, limit))]
+        reviews = reviews_for_contents(self.conn, [(i["id"], i["content"]) for i in items])
         for item in items:
-            item["review"] = get_review(self.conn, item["id"], item["content"] or "")
+            item["review"] = reviews[item["id"]]
         return items
 
     def summary_for_window(self, kind: str, start: int, end: int) -> sqlite3.Row | None:
