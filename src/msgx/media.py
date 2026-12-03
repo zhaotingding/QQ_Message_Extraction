@@ -6,6 +6,8 @@ from .llm import APIRequestRejected, LLM, RequestNotSent
 import asyncio
 import hashlib
 import logging
+import os
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -218,7 +220,16 @@ class MediaWorker:
         d.mkdir(parents=True, exist_ok=True)
         path = d / f"{sha}{_sniff_ext(data)}"
         if not path.exists():
-            path.write_bytes(data)
+            # 不同下载任务可能取到同一图片。读者只看得到写完的原图。
+            fd, name = tempfile.mkstemp(dir=d)
+            temporary = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as pending:
+                    pending.write(data)
+                if not path.exists():
+                    os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
         return DownloadedImage(path, sha)
 
     # ---------- main ----------

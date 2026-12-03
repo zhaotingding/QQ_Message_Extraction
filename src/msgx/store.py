@@ -386,7 +386,7 @@ class Store(MessageStore, SummaryStore, TopicStore, UsageStore, ImageAnalysisSto
         now = time.monotonic()
         revision = (self.conn.total_changes, self.conn.execute("PRAGMA data_version").fetchone()[0])
         cached = getattr(self, "_stats_cache", None)
-        if cached and cached[0] == revision and now - cached[1] < 3:
+        if not self.conn.in_transaction and cached and cached[0] == revision and now - cached[1] < 3:
             return cached[2].copy()
         q = lambda sql, *a: self.conn.execute(sql, a).fetchone()[0]  # noqa: E731
         values = {
@@ -405,5 +405,6 @@ class Store(MessageStore, SummaryStore, TopicStore, UsageStore, ImageAnalysisSto
                 f" AND media_path<>'' AND COALESCE(vision_tries,0) < {int(VISION_MAX_TRIES)}"
             ),
         }
-        self._stats_cache = revision, now, values
+        if not self.conn.in_transaction:
+            self._stats_cache = revision, now, values
         return values.copy()
