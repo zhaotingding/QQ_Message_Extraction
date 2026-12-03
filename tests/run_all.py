@@ -1,4 +1,4 @@
-"""一键运行全部测试。
+"""运行 Python 回归套件，含旧 Tk 对照界面。产品窗口由 electron_smoke.cjs 单独验收。
 
 用法（在项目根目录）：
     conda run -n msgx --no-capture-output python -s tests\\run_all.py
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 import sys
 from pathlib import Path
 
@@ -19,7 +20,7 @@ sys.path.insert(0, str(PROJ / "src"))  # 套件不借用外层项目的运行入
 from msgx import conda_runtime
 
 SUITES = [
-    ("群发二次确认、退群清理与本机接口", "test_group_actions.py"),
+    ("群发二次确认、退群留档与本机接口", "test_group_actions.py"),
     ("可编辑图片主题规则", "test_image_rules.py"),
     ("深浅主题与本地外观保存", "test_theme.py"),
     ("复选框勾选样式", "test_check_style.py"),
@@ -48,10 +49,12 @@ SUITES = [
     ("摘要朗读：分段、调度与引擎降级", "test_tts.py"),
     ("摘要朗读界面：按钮、高亮与切文停读", "test_reader_voice_gui.py"),
     ("自动周期任务与失败恢复", "test_period_scheduler.py"),
+    ("安装组件与账号配置", "test_managed_napcat.py"),
     ("媒体校验", "test_media.py"),
     ("群列表属主", "test_groups.py"),
     ("当日群活跃度与群筛选", "test_group_activity.py"),
-    ("实时消息详情与筛选界面", "test_realtime_gui.py"),
+    ("Electron 消息首屏读取与组合筛选", "test_message_list_view.py"),
+    ("旧 Tk 实时消息详情与筛选界面", "test_realtime_gui.py"),
     ("关键词消息与只读历史检索", "test_message_keywords.py"),
     ("无额外推理与过滤链路", "test_pipeline.py"),
     ("服务生命周期", "test_service.py"),
@@ -60,8 +63,8 @@ SUITES = [
     ("断线原因与重连", "test_connection.py"),
     ("二维码刷新与协议恢复", "test_login.py"),
     ("手动强制重启与进程隔离", "test_napcat_restart.py"),
-    ("界面构建", "test_gui.py"),
-    ("界面操作反馈", "test_gui_feedback.py"),
+    ("旧 Tk 界面构建", "test_gui.py"),
+    ("旧 Tk 界面操作反馈", "test_gui_feedback.py"),
     ("Windows 图标实际像素", "test_icon_windows.py"),
     ("与我相关的消息", "test_related_messages.py"),
 ]
@@ -70,19 +73,24 @@ SUITES = [
 def main() -> int:
     try:
         conda_runtime.require_environment()
-        prefix = conda_runtime.command()  # 每组测试显式进入同一个项目 Conda 环境。
     except RuntimeError as exc:
         print(str(exc))
         return 1
 
-    env = os.environ.copy()
+    env = {k: v for k, v in os.environ.items() if k.upper() not in {
+        "MSGX_ROOT", "MSGX_PREFS", "MSGX_CONFIG", "MSGX_PROGRAM_RESOURCES", "MSGX_TEST_CREDENTIALS",
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_ADMIN_KEY",
+        "ONEBOT_ACCESS_TOKEN"} and not k.upper().endswith(("_API_KEY", "_ACCESS_TOKEN"))}
+    env["NO_PROXY"] = "127.0.0.1,localhost"
     env.update(MSGX_CONDA_ENV=conda_runtime.environment_name(), PYTHONNOUSERSITE="1", PYTHONPATH=str(PROJ / "src"))
     results: list[tuple[str, int]] = []
     for title, script in SUITES:
         print("=" * 62)
         print(f"  {title}  ({script})")
         print("=" * 62)
-        r = subprocess.run([*prefix, str(HERE / script)], cwd=str(PROJ), env=env)
+        with tempfile.TemporaryDirectory(prefix="msgx-regression-") as isolated:
+            r = subprocess.run([sys.executable, "-s", str(HERE / script)], cwd=PROJ,
+                               env={**env, "MSGX_ROOT": isolated})
         results.append((title, r.returncode))
         print()
 

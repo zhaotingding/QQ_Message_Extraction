@@ -12,6 +12,7 @@ from pathlib import Path
 from aiohttp import WSMsgType, web
 
 from .store import Store
+from .protocol_session import self_membership_notice
 
 log = logging.getLogger("msgx.onebot")
 
@@ -43,6 +44,8 @@ async def _inject(request: web.Request) -> web.Response:
 
     body 可以是单个 OneBot 事件对象，也可以是事件数组。
     """
+    if not _local_authorized(request):
+        return web.json_response({"ok": False, "error": "需要已授权的本机 JSON 请求"}, status=403)
     pipe = request.app["pipe"]
     try:
         payload = await request.json()
@@ -131,6 +134,8 @@ async def _ws(request: web.Request) -> web.WebSocketResponse:
                             pipe.note_ws_online(ws, online)
                     continue
                 if event.get("post_type") in ("notice", "request"):
+                    if self_membership_notice(event) and (not target or str(event["self_id"]) == target):
+                        pipe.request_group_refresh(ws)
                     continue
                 if event.get("post_type") == "message":
                     pipe.note_ws_online(ws, True)
@@ -244,12 +249,13 @@ async def _read_store(source: Store, query):
     return await asyncio.to_thread(read)
 
 
-def _local_edit_allowed(request: web.Request) -> bool:
-    return request.content_type == "application/json" and not request.headers.get("Origin")
+def _local_authorized(request: web.Request, *, require_json: bool = True) -> bool:
+    return (request.remote in ("127.0.0.1", "::1") and "Origin" not in request.headers
+            and (not require_json or request.content_type == "application/json") and _auth_ok(request))
 
 
 async def _message_vision(request: web.Request) -> web.Response:
-    if not _local_edit_allowed(request):
+    if not _local_authorized(request):
         return web.json_response({"ok": False, "error": "仅接受本地程序的 JSON 请求"}, status=403)
     try:
         result = await request.app["pipe"].media.manual_vision(int(request.match_info["image_id"]))
@@ -261,7 +267,7 @@ async def _message_vision(request: web.Request) -> web.Response:
 
 
 async def _message_summary_include(request: web.Request) -> web.Response:
-    if not _local_edit_allowed(request):
+    if not _local_authorized(request):
         return web.json_response({"ok": False, "error": "仅接受本地程序的 JSON 请求"}, status=403)
     try:
         include = (await request.json())["include"]
@@ -277,6 +283,8 @@ async def _message_summary_include(request: web.Request) -> web.Response:
 
 async def _billing(request: web.Request) -> web.Response:
     """真实账单：官方余额 + 平台逐日消费（有 token 时）。"""
+    if not _local_authorized(request, require_json=False):
+        return web.json_response({"ok": False, "error": "需要已授权的本机操作"}, status=403)
     pipe = request.app["pipe"]
     try:
         data = await pipe.billing_snapshot(refresh=True)
@@ -303,6 +311,8 @@ async def _groups_refresh(request: web.Request) -> web.Response:
     这就是「只关注目前已登录账号的群」。**默认不删**：自动路径不能有副作用，
     删数据必须由用户显式点一下。
     """
+    if not _local_authorized(request, require_json=False):
+        return web.json_response({"ok": False, "error": "需要已授权的本机操作"}, status=403)
     pipe = request.app["pipe"]
     prune = str(request.query.get("prune", "")).lower() in ("1", "true", "yes")
     try:
@@ -313,13 +323,14 @@ async def _groups_refresh(request: web.Request) -> web.Response:
 
 
 async def _topic_update(request: web.Request) -> web.Response:
-    if request.remote not in ("127.0.0.1", "::1") or not _local_edit_allowed(request) or not _auth_ok(request):
+    if not _local_authorized(request):
         return web.json_response({"ok": False, "error": "仅允许本机授权 JSON 操作"}, status=403)
     try:
         body = await request.json()
         if not isinstance(body, dict) or not isinstance(body.get("name"), str):
             raise ValueError("请填写主题名称")
-        result = request.app["pipe"].topics.request(body["name"], confirmed=body.get("confirmed"), repeat=body.get("repeat"))
+        result = request.app["pipe"].topics.request(body["name"], confirmed=body.get("confirmed"),
+            repeat=body.get("repeat"), keywords=body.get("keywords"), rebuild=body.get("rebuild") is True)
         return web.json_response({"ok": True, **result})
     except (ValueError, RuntimeError) as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=409)
@@ -330,7 +341,7 @@ async def _prompt_status(request: web.Request) -> web.Response:
 
 
 async def _group_operation(request: web.Request) -> web.Response:
-    if request.remote not in ("127.0.0.1", "::1") or not _local_edit_allowed(request) or not _auth_ok(request):
+    if not _local_authorized(request):
         return web.json_response({"ok": False, "error": "仅允许本机授权 JSON 操作"}, status=403)
     try:
         body = await request.json()
@@ -348,7 +359,9 @@ async def _group_operation(request: web.Request) -> web.Response:
             actions.cancel(str(body.get("job_id", "")))
             result = {"note": "已请求停止后续群，正在等待当前提交结果"}
         return web.json_response({"ok": True, "result": result})
-    except (ValueError, TypeError, KeyError, RuntimeError, OSError, asyncio.TimeoutError) as exc:
+    except asyncio.TimeoutError:
+        return web.json_response({"ok": False, "error": "核对群信息时协议端未及时应答，请检查 QQ 连接后重新预览"}, status=409)
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=409)
 
 
@@ -360,7 +373,7 @@ async def _group_operation_status(request: web.Request) -> web.Response:
 
 
 async def _prompt_action(request: web.Request) -> web.Response:
-    if request.remote not in ("127.0.0.1", "::1") or not _local_edit_allowed(request) or not _auth_ok(request):
+    if not _local_authorized(request):
         return web.json_response({"ok": False, "error": "仅允许本机授权 JSON 操作"}, status=403)
     try:
         body = await request.json()
@@ -374,7 +387,7 @@ async def _prompt_action(request: web.Request) -> web.Response:
     return web.json_response({"ok": True, **result})
 
 
-async def _summary_retry(request: web.Request) -> web.Response:
+async def _summary_retry(request: web.Request, *, regenerate: bool = False) -> web.Response:
     # GUI 本机 JSON 请求；拒绝浏览器跨站请求，避免意外触发收费补生成。
     if request.remote not in ("127.0.0.1", "::1") or request.headers.get("Origin") or not _auth_ok(request):
         return web.json_response({"ok": False, "error": "仅允许本机授权操作"}, status=403)
@@ -382,12 +395,20 @@ async def _summary_retry(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "需要 JSON 请求"}, status=400)
     try:
         body = await request.json()
+        retrieve_only = body.get("retrieve_only", False)
+        if type(retrieve_only) is not bool or (regenerate and retrieve_only):
+            raise ValueError("不一致的摘要恢复操作")
         result = request.app["pipe"].retry_summary_job(
             str(body["kind"]), str(body["start_date"]), str(body["end_date"]),
-            confirmed=body.get("confirmed") is True, revision=float(body["updated_at"]))
+            confirmed=body.get("confirmed") is True, revision=float(body["updated_at"]),
+            mode="regenerate" if regenerate else "retrieve" if retrieve_only else "retry")
     except (KeyError, ValueError, TypeError, AttributeError):
         return web.json_response({"ok": False, "error": "未确认或任务状态已变化，请刷新后重新确认"}, status=409)
     return web.json_response(result)
+
+
+async def _summary_regenerate(request: web.Request) -> web.Response:
+    return await _summary_retry(request, regenerate=True)
 
 
 def build_app(cfg: dict, pipeline) -> web.Application:
@@ -409,6 +430,7 @@ def build_app(cfg: dict, pipeline) -> web.Application:
     app.router.add_post("/summary/now", _summary_now)
     app.router.add_get("/summary/days", _summary_days)
     app.router.add_post("/summary/retry", _summary_retry)
+    app.router.add_post("/summary/regenerate", _summary_regenerate)
     app.router.add_get("/prompt-evolution", _prompt_status)
     app.router.add_post("/topics/update", _topic_update)
     app.router.add_post(r"/prompt-evolution/{action:update|restore}", _prompt_action)

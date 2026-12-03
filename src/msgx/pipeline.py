@@ -15,7 +15,7 @@ from .prefs import skip_reason
 from .store import Store
 from .summarize import Summarizer
 
-from .protocol_session import ProtocolSession
+from .protocol_session import ProtocolSession, self_membership_notice
 from .billing_coordinator import BillingCoordinator
 from .summary_scheduler import SummaryScheduler
 from .time_rules import BEIJING as SHANGHAI
@@ -38,6 +38,7 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
         self.summarizer = Summarizer(self.cfg, self.store, self.llm)
         from .topic_reports import TopicReports
         self.topics = TopicReports(self.store, self.llm)
+        self.topics.recover_interrupted()
 
         # 老库的历史金额回填（幂等、一次性）。放在这里而不是 start()：`msgx stats`
         # 这类只读命令不会调 start()，但同样要显示「累计花费」，所以两条路都得走到。
@@ -52,8 +53,8 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
         self._tasks: list[asyncio.Task] = []
         self._init_protocol_session()
         from .group_actions import GroupActions
-        self.departed_groups = self.store.departure_cutoffs(self.target_account)
         self.group_actions = GroupActions(self, prefs_path=os.environ.get("MSGX_PREFS"))
+        self.departed_groups = self.store.departure_cutoffs(self.target_account)
         self._init_billing_coordinator()
         self._init_summary_scheduler()
         self.started_at = time.time()
@@ -88,6 +89,7 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
             asyncio.create_task(self._media_loop(), name="media"),
             asyncio.create_task(self._image_analysis_loop(), name="image-analysis"),
             asyncio.create_task(self._prune_loop(), name="prune"),
+            asyncio.create_task(self._protocol_log_loop(), name="protocol-log"),
             asyncio.create_task(self._billing_loop(), name="billing"),
             asyncio.create_task(self._watchdog_loop(), name="watchdog"),
             asyncio.create_task(self._summary_loop(), name="summary-schedule"),
@@ -149,12 +151,17 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
         # 它把 self_id 填成 0 —— 若不设防，探针会把群属主写成 "0"。
         if self_id.isdigit() and self_id != "0" and self.bot_uin != self_id:
             self.bot_uin = self_id
+        if self_membership_notice(event):
+            self.request_group_refresh()
+            return {"ok": True, "reason": "正在核对当前账号的群成员列表"}
         msg: Msg | None = parse_onebot_event(event, self_id, {self_id})
         if msg is None:
             self.counters["skipped"] += 1
             return {"ok": False, "reason": "非群消息或空消息"}
 
-        if msg.ts <= self.departed_groups.get(msg.group_id, -1):
+        cutoff = (self.departed_groups.get(msg.group_id, -1) if self.target_account
+                  else self.store.departure_cutoff(self_id, msg.group_id))
+        if msg.ts <= cutoff:
             self.counters["skipped"] += 1
             return {"ok": False, "reason": "已确认退群的旧消息，未重新入库"}
 
@@ -221,11 +228,12 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
         while not self._stop.is_set():
             try:
                 await asyncio.sleep(6 * 3600)
-                r = self.store.prune(
+                count, paths = self.store.prune_records(
                     int(self.cfg["retention"]["keep_days_raw"]),
                     int(self.cfg["retention"]["keep_days_media"]),
                 )
-                log.info("清理完成: %s", r)
+                removed = await asyncio.to_thread(self.store.remove_expired_files, paths)
+                log.info("清理完成: %s", {"messages_deleted": count, "media_files_deleted": removed})
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
@@ -243,6 +251,9 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
             "vision_enabled": llm.vision_available,
             "api_provider": llm.cfg.get("api", {}).get("provider", "旧版 DeepSeek"),
             "api_model": llm.llm["model"],
+            "api_profile": llm.cfg.get("active_api_profile", ""),
+            "api_account_label": llm.cfg.get("api", {}).get("account_label", ""),
+            "api_auth_error": llm.authentication_issue,
             "spent_today_cny": round(self.llm.spent_today_cny(), 4),
             "budget_cny": self.cfg["llm"]["max_daily_cost_cny"],
             # 真实账单快照（可能为空：启动后 20 秒内还没抓第一次）。只读缓存，不打网络。

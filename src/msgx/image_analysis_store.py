@@ -86,9 +86,10 @@ class ImageAnalysisStore:
         eligible = (" FROM message_images i JOIN messages m ON m.id=i.message_row"
                     " WHERE i.screen_state='done' AND i.screen_score>=? AND i.screen_version=? AND i.vision_state<>'ok' AND m.ts>=? AND " +
                     sender_sql + group_sql + " AND " + current_scope +
-                    " AND (?='' OR EXISTS(SELECT 1 FROM message_receipts r WHERE r.message_row=m.id AND r.account=?))")
+                    " AND (?='' OR EXISTS(SELECT 1 FROM message_receipts r WHERE r.message_row=m.id AND r.account=?))"
+                    " AND NOT EXISTS(SELECT 1 FROM group_departures d WHERE d.account=? AND d.group_id=m.group_id AND d.left_at>=m.ts)")
         params = (options["threshold"], rules_version(options.get("keyword_rules")), time.time()-options["history_days"]*86400,
-                  *sender_params, *groups, *scope_params, account, account)
+                  *sender_params, *groups, *scope_params, account, account, account)
         # 降低阈值后的新候选也从首次命中时计时；限定范围与每批5张，不全库反复写入。
         new = list(self.conn.execute("SELECT i.id" + eligible + " AND i.auto_state='' AND i.auto_ready_at=0 LIMIT 5", params))
         if new:
@@ -125,4 +126,4 @@ class ImageAnalysisStore:
             "SELECT i.vision_text FROM message_images i JOIN messages m ON m.id=i.message_row"
             " JOIN messages current ON current.id=? WHERE i.media_hash=? AND i.vision_state='ok'"
             " AND i.vision_text<>'' AND m.group_id=current.group_id AND m.text=current.text"
-            " AND ABS(m.ts-current.ts)<=180 LIMIT 1", (message_row, digest)).fetchone() if digest else None
+            " AND m.ts BETWEEN current.ts-180 AND current.ts+180 LIMIT 1", (message_row, digest)).fetchone() if digest else None

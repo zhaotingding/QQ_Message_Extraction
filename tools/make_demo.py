@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 import urllib.request
 from pathlib import Path
@@ -242,11 +243,17 @@ def main() -> int:
     print(f"已生成 {len(events)} 条事件 -> {out}")
 
     if args.post:
+        sys.path.insert(0, str(ROOT / "src"))
+        from msgx.config import load
+        headers = {"Content-Type": "application/json"}
+        token = load()["onebot"].get("access_token")
+        if token:
+            headers["Authorization"] = "Bearer " + token
         url = f"http://127.0.0.1:{args.port}/inject"
         body = json.dumps(events).encode("utf-8")
-        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(url, data=body, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=300) as r:
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=300) as r:
                 data = json.loads(r.read().decode("utf-8"))
             print(f"投递成功: {data.get('count')} 条")
         except Exception as exc:  # noqa: BLE001

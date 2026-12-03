@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-import json
+from copy import deepcopy
 import os
 import re
 from pathlib import Path
@@ -67,12 +67,12 @@ def load(path: Path | str | None = None) -> dict:
     """读取偏好。文件不存在或损坏时返回默认值（并保留原始文件不动）。"""
     p = Path(path) if path else None
     if p is None or not p.exists():
-        return json.loads(json.dumps(DEFAULTS))
+        return deepcopy(DEFAULTS)
     try:
         data = yaml_config.read(p)
     except (OSError, ValueError):
-        return json.loads(json.dumps(DEFAULTS))
-    return _merge(json.loads(json.dumps(DEFAULTS)), data if isinstance(data, dict) else {})
+        return deepcopy(DEFAULTS)
+    return _merge(deepcopy(DEFAULTS), data if isinstance(data, dict) else {})
 
 
 def save(prefs: dict, path: Path | str) -> None:
@@ -130,20 +130,21 @@ def load_raw(path: Path | str | None = None) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def load_from_env() -> dict | None:
+def load_from_env(*, strict: bool = True) -> dict | None:
     """服务进程侧：若设置了 MSGX_PREFS 且文件存在，返回偏好；否则 None。"""
     raw = os.environ.get(ENV_PREFS)
     if not raw:
         return None
     p = Path(raw)
-    if not p.exists():
-        return None
     try:
-        data = yaml_config.read(p)
-    except (OSError, ValueError):
+        raw = yaml_config.read(p)
+    except FileNotFoundError:
         return None
-    raw = data if isinstance(data, dict) else {}
-    prefs = _merge(json.loads(json.dumps(DEFAULTS)), raw)
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"本机偏好读取失败，请修复 {p} 后再启动服务：{exc}") from exc
+        return None
+    prefs = _merge(deepcopy(DEFAULTS), raw)
     # 界面可以填充空白控件，运行配置只叠加用户写过的项。保存主题不得清空账号或群范围。
     return {key: (raw[key] if key == "filters" else prefs[key]) for key in raw}
 
@@ -154,7 +155,7 @@ def apply_to_config(cfg: dict, prefs: dict) -> dict:
     只覆盖界面明确管理的字段。未设置或为空的项保持 config.yaml 的值不变 ——
     这样「界面留空」等于「沿用配置文件」，而不是「清空」。
     """
-    out = json.loads(json.dumps(cfg, ensure_ascii=False, default=str))
+    out = deepcopy(cfg)
     if "image_analysis" in prefs:
         from .image_policy import validate_analysis
         media = out.setdefault("media", {})
@@ -168,6 +169,8 @@ def apply_to_config(cfg: dict, prefs: dict) -> dict:
 
     prompt = str(prefs.get("summary_prompt") or "").strip()
     if prompt:
+        # 保留主 YAML 的原值，供下次任务在用户清空个人覆盖时读回。
+        out.setdefault("_base_summary_prompt", out.get("summary", {}).get("prompt", ""))
         out.setdefault("summary", {})["prompt"] = prompt
     try:
         target_chars = int(prefs.get("summary_target_chars") or 0)

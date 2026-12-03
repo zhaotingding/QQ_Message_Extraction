@@ -57,13 +57,13 @@ class Desktop:
         self.login_since = 0.0
         self.reload_config()
 
-    def reload_config(self):
+    def reload_config(self, *, strict_preferences=False):
         # 主配置与偏好由现有 YAML 规则合并，项目路径不随前端改变。
         with self.prefs_lock:
             self.base_cfg = load(self.config_path, include_preferences=False)
             self.prefs = prefs.load(self.prefs_file)
             os.environ[prefs.ENV_PREFS] = str(self.prefs_file)
-            self.cfg = load(self.config_path)
+            self.cfg = load(self.config_path, strict_preferences=strict_preferences)
         return self.cfg
 
     @property
@@ -128,9 +128,11 @@ class Desktop:
                 self.cancel_recovery()
                 self.service.recoveries = 0
                 self.service.restart_cancelled = False
-                self.reload_config()
+                self.reload_config(strict_preferences=True)
                 self.account(self.cfg)
                 self.service_cfg = self.cfg
+            else:
+                prefs.load_from_env()  # 自动恢复同样核对磁盘上已保存的接收范围。
             cfg = self.service_cfg
             managed = bool(cfg["napcat"].get("managed_dir"))
             if managed and (PROGRAM_ROOT / "protocol-skipped").is_file():
@@ -395,9 +397,14 @@ class Desktop:
             return self.stop()
         if action in ("status.relogin", "status.restart"):
             return self.login(action, p)
-        if action == "status.retrySummary":
+        if action in ("status.retrySummary", "status.regenerateSummary"):
             body = {key: p[key] for key in ("kind", "start_date", "end_date", "updated_at")}
-            return self.request("/summary/retry", method="POST", payload={**body, "confirmed": True})
+            if action == "status.regenerateSummary":
+                if p.get("confirmed") is not True:
+                    raise ValueError("请先确认重新生成可能再次计费")
+                return self.request("/summary/regenerate", method="POST", payload={**body, "confirmed": True})
+            return self.request("/summary/retry", method="POST", payload={
+                **body, "confirmed": True, "retrieve_only": p.get("retrieve_only") is True})
         if action == "status.billing":
             return self.request("/billing", timeout=90)
         if action == "status.openBilling":
@@ -459,7 +466,7 @@ def main(argv=None):
         ident = request["id"]
         try:
             if busy:
-                raise RuntimeError("桌面后台还有请求未完成，稍后可重新安装更新。")
+                raise RuntimeError("桌面后台还有请求未完成，请稍后重试。")
             value = ctx.dispatch(request["action"], request["payload"])
             response = {"id": ident, "ok": True, "value": value}
             line = json.dumps(response, ensure_ascii=False)
@@ -472,7 +479,10 @@ def main(argv=None):
         return response["ok"]
 
     # 图片识别、重启等耗时请求不阻塞读取状态和浏览本地历史。
-    pool = ThreadPoolExecutor(max_workers=8)
+    fast_pool = ThreadPoolExecutor(max_workers=8)
+    slow_pool = ThreadPoolExecutor(max_workers=3)
+    slow_actions = {"messages.vision", "status.billing", "status.restart", "status.relogin",
+                    "reader.topicUpdate", "settings.prompt.update"}
     tasks = set()
     try:
         for line in sys.stdin:
@@ -481,16 +491,18 @@ def main(argv=None):
             if request["action"] == "desktop.close":
                 for_update = request["payload"].get("forUpdate", False)
                 # 常规轮询通常很快结束。短暂等待，仍忙时保留后台与窗口供稍后重试。
-                busy = for_update and bool(wait(tasks, timeout=2).not_done)
+                busy = bool(wait(tasks, timeout=2).not_done)
                 closed = reply(request, busy=busy)
-                if closed or not for_update:
+                if closed:
                     break
             else:
+                pool = slow_pool if request["action"] in slow_actions else fast_pool
                 tasks.add(pool.submit(reply, request))
     finally:
+        fast_pool.shutdown(wait=True, cancel_futures=True)
+        slow_pool.shutdown(wait=True, cancel_futures=True)
         if not ctx.closing:
             ctx.close()
-        pool.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":

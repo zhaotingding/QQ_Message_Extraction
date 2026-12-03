@@ -8,6 +8,20 @@ const { join } = require('node:path')
 const { configureSignedFeed, readPublicKey } = require('../installer/signed-feed.cjs')
 const providerApi = createRequire(join(__dirname, '../desktop/package.json'))('electron-updater/out/providers/Provider')
 
+test('报告子帧只打开刚选中的网页链接', async () => {
+  const { openReportLink } = require('../desktop/report-links.cjs')
+  const entry = 'msgx://app/index.html', url = 'https://example.invalid/article'
+  const opened = []
+  const frame = { url: 'msgx://report/period/id-1', parent: {url: entry}, executeJavaScript: async () => url }
+  const event = { frame, initiator: frame, url }
+  const open = value => opened.push(value)
+  await openReportLink(event, entry, open)
+  frame.executeJavaScript = async () => false
+  await openReportLink(event, entry, open)
+  await openReportLink({...event, url:'about:blank'}, entry, open)
+  assert.deepEqual(opened, [url])
+})
+
 function setup(version = '1.0.6') {
   const updater = new EventEmitter()
   updater.checkForUpdates = async () => ({ isUpdateAvailable: true, updateInfo: { version } })
@@ -53,6 +67,17 @@ test('发现正式版后等待用户下载，校验结束后才请求安全关�
   updater.emit('error', new Error('模拟安装器启动失败'))
   assert.equal(manager.status().canInstall, true)
   assert.equal(effects.at(-1), 'restore')
+})
+
+test('已安装 1.10.0 时拒绝 1.2.0 并接受 2.0.0', async () => {
+  const deps = createRequire(join(__dirname, '../desktop/package.json'))
+  const { AppUpdater } = deps('electron-updater/out/AppUpdater')
+  const { updater } = setup()
+  Object.assign(updater, { currentVersion: '1.10.0',
+    isUpdateSupported: () => true, isUserWithinRollout: () => true })
+  const available = version => AppUpdater.prototype.isUpdateAvailable.call(updater, {version})
+  assert.equal(await available('1.2.0'), false)
+  assert.equal(await available('2.0.0'), true)
 })
 
 test('下载校验失败不停止应用或启动安装程序', async () => {

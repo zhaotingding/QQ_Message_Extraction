@@ -277,11 +277,14 @@ class App(StatusPage, SettingsPage, UsagePage, ReaderPage, RealtimePage, LoginAc
             self._billing_finished(value)
         elif kind == "summary_retry_done":
             self._summary_retry_busy = False
-            self.btn_summary_retry.configure(state="normal")
+            self._set_recovery_buttons()
             proc, result = value
             if proc is not self.proc:
                 return
-            note = ("已找到成稿，直接复用" if result.get("state") == "done" else "已加入自动摘要队列") if result.get("ok") else result.get("error", "补生成提交失败")
+            if result.get("ok"):
+                note = result.get("message") or ("已找到成稿，直接复用" if result.get("state") == "done" else "已加入自动摘要队列")
+            else:
+                note = result.get("error", "补生成提交失败")
             self.status.set(note)
             self._log_ui(f"[界面] {note}\n")
         elif kind == "messages":

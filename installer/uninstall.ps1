@@ -34,9 +34,18 @@ if ([IO.Path]::GetDirectoryName($uninstaller) -ne $installRoot -or
 if ($PSCmdlet.ShouldProcess("$productName $($entry.DisplayVersion) [$installRoot]", '卸载程序，保留个人资料')) {
     # NSIS 在部分执行策略下按进程名查找，源码版曾使用与正式安装版相同的名称。
     $processName = [IO.Path]::GetFileNameWithoutExtension($executableName)
-    if (Get-Process -Name $processName -ErrorAction SilentlyContinue) {
-        throw "还有 $executableName 正在运行。请正常退出同名应用后再卸载。"
+    $prefix = $installRoot.TrimEnd('\') + '\'
+    $running = Get-Process | Where-Object {
+        $_.ProcessName -eq $processName -or ($_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase))
+    } | Select-Object -First 1
+    if ($running) { throw "请先正常关闭 $($running.ProcessName)，再卸载。" }
+    $temporary = Join-Path ([IO.Path]::GetTempPath()) ("msgx-uninstall-" + [guid]::NewGuid() + ".exe")
+    try {
+        Copy-Item -LiteralPath $uninstaller -Destination $temporary -ErrorAction Stop
+        # NSIS 的 _?= 必须位于命令行末尾，含空格的路径也不能加引号。
+        $result = Start-Process -FilePath $temporary -ArgumentList "/S /currentuser _?=$installRoot" -WindowStyle Hidden -Wait -PassThru
+        if ($result.ExitCode -ne 0) { throw "卸载器退出码：$($result.ExitCode)" }
+    } finally {
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
     }
-    $result = Start-Process -FilePath $uninstaller -ArgumentList '/S', '/currentuser' -WindowStyle Hidden -Wait -PassThru
-    if ($result.ExitCode -ne 0) { throw "卸载器退出码：$($result.ExitCode)" }
 }

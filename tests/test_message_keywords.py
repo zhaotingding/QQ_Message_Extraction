@@ -54,6 +54,36 @@ class MessageKeywordTests(unittest.TestCase):
         row["keyword_matches"] = matching_message(rules, row)
         self.assertIn(("Codex", True), keyword_preview(rules, row)["keyword_excerpt"])
 
+    def test_guarded_word_list_ignores_empty_branch_and_labels_only_positive_terms(self):
+        rule = r"re:^(?![\s\S]*(?:价格|广告))[\s\S]*(?:6\.2|灰度|重置|tibo|)"
+        rules = compile_rules([rule])
+        self.add("完全无关的聊天")
+        self.add("广告提及重置")
+        rid = self.add("回复：灰度期间重置了两次，重置后观察。")
+        rows = self.store.recent_messages(keyword_rules=rules)
+        self.assertEqual([item["id"] for item in rows], [rid])
+        row = rows[0]
+        row["keyword_matches"] = matching_message(rules, row)
+        result = keyword_preview(rules, row)
+        self.assertEqual(result["keyword_labels"], [{"rule": rule, "examples": ["灰度", "重置"]}])
+        self.assertEqual([text for text, hit in result["keyword_excerpt"] if hit], ["灰度", "重置", "重置"])
+
+    def test_context_wildcards_and_captures_do_not_become_message_labels(self):
+        for rule, value, expected in [
+            (r"re:.*重置.*", "公告：本周重置时间有变化", ["重置"]),
+            (r"re:重置|灰度|", "普通消息", None),
+            (r"re:.*(?:C\+\+|a\|b|).*", "使用 C++ / a|b", ["C++", "a|b"]),
+            (r"re:(?=(重置))", "重置计划", ["重置"]),
+            (r"re:^.*$", "一整条普通消息", []),
+            (r"re:^(.+)$", "一整条普通消息", []),
+        ]:
+            with self.subTest(rule=rule):
+                rules = compile_rules([rule])
+                row = {"text": value}
+                row["keyword_matches"] = matching_message(rules, row)
+                labels = keyword_preview(rules, row)["keyword_labels"]
+                self.assertEqual(labels[0]["examples"] if labels else None, expected)
+
     def test_historical_context_is_same_group_bounded_ordered_and_multi_image_aware(self):
         before = [self.add("前文") for _ in range(50)]
         anchor = self.add("关键词", images=True)

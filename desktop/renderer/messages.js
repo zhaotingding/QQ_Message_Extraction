@@ -3,8 +3,9 @@ import { decorateAction } from './workbench.js';
 const OPERATION_LABELS = {
   pending: '待发送', sending: '已提交，等待结果', sent: '发送成功',
   unknown: '结果未知', failed: '明确失败', not_sent: '未发送',
-  left: '已退群，清理未完成', cleaned: '已退群并清理',
+  left: 'QQ 已确认退出，待同步本地标记', departed: '已退出，历史保留', cleaned: '旧版已退群并清理',
 };
+const HOME_PAGE_SIZE = 300;
 const time = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
@@ -47,7 +48,8 @@ function formatTime(seconds) {
 }
 
 function groupName(row) {
-  return row.group_name || row.group_id || '—';
+  const label = row.group_name || row.group_id || '—';
+  return row.departed ? '已退出 · ' + label : label;
 }
 
 function snippet(row) {
@@ -74,19 +76,27 @@ function mediaLabel(row) {
 }
 
 // 匹配及截取在 Python 完成，浏览器仅将命中片段作为纯文本标绿。
+function markedText(parts) {
+  const fragment = document.createDocumentFragment();
+  for (const [text, hit] of parts) {
+    fragment.append(hit ? node('mark', text) : document.createTextNode(text));
+  }
+  return fragment;
+}
+
 function keywordExcerpt(row, action) {
   const item = control('', action);
   item.className = 'keyword-excerpt';
-  for (const [text, hit] of row.keyword_excerpt) {
-    item.append(hit ? node('mark', text) : document.createTextNode(text));
-  }
+  item.append(markedText(row.keyword_excerpt || [[snippet(row), false]]));
+  item.title = item.textContent;
   return item;
 }
 
 function keywordLabels(row) {
-  const group = node('div');
+  const group = node('div', null, 'keyword-labels');
   for (const { rule, examples } of row.keyword_labels) {
     const label = examples.join('、') || (rule.startsWith('re:') ? '正则匹配' : rule);
+    if (group.childNodes.length) group.append('、');
     group.append(Object.assign(node('span', label, 'keyword-label'), { title: rule }));
   }
   return group;
@@ -229,7 +239,10 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   let selectedId = null;
   let selectedDetails;
   let contextId = null;
-  let groupForTrend = saved.trend || '';
+  let lastActivityRow = '';
+  let inspectedGroup = listOnly ? saved.inspectedGroup || '' : '';
+  let groupDirectory = new Map();
+  let observedLeave = '', refreshedLeave = '';
   let ascending = Boolean(saved.ascending);
   let keywordOffset = saved.keywordOffset || 0;
   let loadVersion = 0;
@@ -245,11 +258,14 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   let jobInitialized = false;
   let jobVersion = 0;
   let jobTimer;
+  let messageLimit = Number(saved.limit) || 200;
+  const pageCursors = listOnly ? [...(saved.pageCursors || [])] : [];
+  let nextCursor = null;
   const page = node('section', null, 'msgx-messages');
   container.append(page);
 
   const filter = choice('显示', [['all', '全部消息'], ['images', '仅看图片']], saved.filter || 'all');
-  const group = choice('群', [['', '全部群'], ...(saved.group ? [[saved.group, saved.group]] : [])], saved.group || '');
+  const group = choice('群', [['', '全部群'], ...(saved.group ? [[saved.group, saved.groupLabel || saved.group]] : [])], saved.group || '');
   let sender = saved.sender || null;
   const highlight = { group: '', sender: '' };
   const senderChip = control('', () => { sender = null; highlight.sender = ''; changeFilter(); });
@@ -265,8 +281,8 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   const limit = node('input');
   limit.type = 'number';
   limit.min = 1;
-  limit.max = 300;
-  limit.value = saved.limit || 200;
+  if (!listOnly) limit.max = HOME_PAGE_SIZE;
+  limit.value = messageLimit;
   limit.className = 'msgx-limit';
   const countLabel = node('label', '条数');
   countLabel.append(limit);
@@ -277,6 +293,15 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   status.setAttribute('aria-live', 'polite');
   const toolbar = node('div', null, 'toolbar msgx-toolbar');
   toolbar.append(auto.label, refreshButton, countLabel, filter.label, group.label, senderChip, clearFilters, backLive);
+  const pager = node('span', null, 'msgx-page-buttons');
+  const newer = control('较新一页', () => openPage(pageCursors.length - 1));
+  const older = control('较早一页', () => openPage(pageCursors.length + 1));
+  const latest = control('回到最新', () => openPage(0));
+  if (listOnly) {
+    pager.append(newer, older, latest);
+    toolbar.append(pager);
+    updatePager();
+  }
 
   const messageGrid = grid(['时间', '群', '发送者', '内容', '图片与识别']);
   messageGrid.wrap.classList.add('msgx-current');
@@ -289,7 +314,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   const tabButtons = new Map();
   for (const [id, name] of Object.entries(names)) {
     const view = node('section', null, `msgx-message-view msgx-view-${id}`);
-    panel.append(view);
+    if (!listOnly || id === 'list') panel.append(view);
     views.set(id, view);
     if (id === 'list') continue; // 主页显示实时列表；此处仅在定位同群上下文时进入列表。
     const icons = { list: 'messages', activity: 'usage', related: 'person', keywords: 'tag', broadcast: 'send' };
@@ -313,10 +338,24 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
 
   const activitySummary = node('p', null, 'msgx-muted');
   const period = choice('趋势天数', [['7', '7'], ['14', '14'], ['30', '30']], saved.period || '14');
-  period.input.onchange = () => refresh(true);
+  period.input.onchange = () => {
+    renderActivity();
+    void refresh(true);
+  };
   const leave = control('退出所选群…', () => showOperation('leave'));
+  const leaveNote = node('p', '', 'msgx-muted');
+  leaveNote.setAttribute('role', 'status');
+  leaveNote.hidden = true;
+  const readLeave = control('读取本次退群结果', () => loadJob(observedLeave));
+  readLeave.hidden = true;
+  const backActivity = control('返回群活跃度', () => app.navigate('messages'));
+  if (listOnly) {
+    toolbar.append(leave, backActivity);
+    status.after(leaveNote, readLeave);
+  }
   const activityBar = node('div', null, 'toolbar msgx-toolbar');
-  activityBar.append(period.label, leave);
+  activityBar.append(period.label);
+  if (!listOnly) activityBar.append(leave);
   const sort = control(ascending ? '综合日均 ↑' : '综合日均 ↓', () => {
     ascending = !ascending;
     sort.textContent = ascending ? '综合日均 ↑' : '综合日均 ↓';
@@ -328,7 +367,13 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   const trendCanvas = node('canvas', null, 'msgx-trend');
   trendCanvas.role = 'img';
   const trendNote = node('p', null, 'msgx-muted');
-  activityView.append(activitySummary, activityBar, activityGrid.wrap, trendLabel, trendCanvas, trendNote);
+  activityView.append(activitySummary, activityBar);
+  if (!listOnly) activityView.append(leaveNote, readLeave);
+  activityView.append(activityGrid.wrap, trendLabel, trendCanvas, trendNote);
+  activityGrid.body.addEventListener('click', event => {
+    const tr = event.target.closest('tr[data-key]');
+    if (tr) activateActivityRow(tr.dataset.key);
+  });
 
   const relatedNote = node('p', null, 'msgx-muted');
   const relatedGrid = grid(['时间', '群', '关系', '发送者', '内容']);
@@ -387,6 +432,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   }
 
   function switchView(id, fetch = true) {
+    if (id !== activeView) lastActivityRow = '';
     if (id !== 'list' && contextId) {
       contextVersion++;
       contextId = null;
@@ -400,7 +446,14 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       view.hidden = key !== id;
       tabButtons.get(key)?.setAttribute('aria-pressed', String(key === id));
     }
-    if (!jobInitialized && (id === 'activity' || id === 'broadcast')) {
+    if (id === 'activity' || id === 'broadcast' || (listOnly && group.input.value)) initJob();
+    if (id === 'activity') renderActivity();
+    if (id === 'related') renderRelated();
+    if (fetch) void refresh(true);
+  }
+
+  function initJob() {
+    if (!jobInitialized) {
       jobInitialized = true;
       void loadJob('').then(() => {
         if (disposed) return;
@@ -408,9 +461,6 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
         updateOperationButtons();
       });
     }
-    if (id === 'activity') renderActivity();
-    if (id === 'related') renderRelated();
-    if (fetch) void refresh(true);
   }
 
   function renderFilters() {
@@ -443,7 +493,11 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     return cell;
   }
 
+  let renderedMessages;
   function renderMessages() {
+    const signature = JSON.stringify([rows, highlight, selectedId]);
+    if (signature === renderedMessages) return;
+    renderedMessages = signature;
     fill(messageGrid, rows.map(row => ({
       id: row.id,
       className: [
@@ -454,10 +508,35 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       cells: [
         formatTime(row.ts), identityCell('group', row.group_id, groupName(row)),
         identityCell('sender', row.sender_id, row.sender_name),
-        Object.assign(control(snippet(row), () => select(row)), { title: snippet(row) }),
+        keywordExcerpt(row, () => select(row)),
         imageCell(row),
       ],
     })), '没有符合筛选条件的消息');
+  }
+
+  function updatePager() {
+    pager.hidden = messageLimit <= HOME_PAGE_SIZE;
+    newer.disabled = !pageCursors.length;
+    older.disabled = !nextCursor;
+    latest.hidden = pageCursors.length < 2;
+  }
+
+  function openPage(index) {
+    if (index < 0) return;
+    if (index > pageCursors.length) {
+      if (!nextCursor) return;
+      pageCursors.push(nextCursor);
+    } else {
+      pageCursors.length = index;
+    }
+    nextCursor = null;
+    updatePager();
+    selectedId = selectedDetails = null;
+    renderDetails();
+    messageGrid.wrap.scrollTop = 0;
+    status.textContent = index ? '正在读取历史消息…' : '正在读取最新消息…';
+    fill(messageGrid, [], '正在读取消息…');
+    void refresh(true);
   }
 
   function select(row) {
@@ -511,12 +590,18 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       return;
     }
     const row = selectedDetails;
+    const fields = [];
+    function fullText(value, empty, className) {
+      const element = node('pre', value || empty, className);
+      if (value) fields.push(element);
+      return element;
+    }
     const metadata = [groupName(row), formatTime(row.ts)].filter(Boolean);
     const header = node('div', null, 'msgx-detail-header');
     header.append(node('strong', row.sender_name || '未知发送者'), node('p', metadata.join(' · '), 'msgx-muted'));
     const receiver = row.receiver_accounts || row.received_by;
     if (receiver) header.append(node('p', `接收账号 ${receiver}`, 'msgx-muted'));
-    details.replaceChildren(header, node('pre', row.text || '（无文本）', 'msgx-detail-body'));
+    details.replaceChildren(header, fullText(row.text, '（无文本）', 'msgx-detail-body'));
     if (row.keyword_matches?.length) details.append(node('p', `命中：${row.keyword_matches.join('、')}`, 'msgx-muted'));
     const images = row.image_id || !row.images?.length ? (row.has_media ? [row] : []) : row.images;
     images.forEach((image, index) => {
@@ -538,8 +623,8 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
         controls.append(vision, include.label);
         details.append(controls);
       }
-      details.append(node('h4', 'OCR'), node('pre', image.ocr_text || '（无文字）'),
-        node('h4', '图片语义'), node('pre', image.vision_text || '（尚未生成）'));
+      details.append(node('h4', 'OCR'), fullText(image.ocr_text, '（无文字）'),
+        node('h4', '图片语义'), fullText(image.vision_text, '（尚未生成）'));
       if (image.screen_state === 'done' || image.screen_state === 'blocked') {
         details.append(node('p', `本地重要度 ${image.screen_score || 0}/100 · ${image.screen_reason || '未提供理由'}`, 'msgx-muted'));
       }
@@ -547,38 +632,65 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       if (image.auto_state === 'unknown') details.append(node('p', '自动分析结果未知，请核对记录', 'msgx-muted'));
       if (image.vision_requested_at) details.append(node('p', `最近尝试图片识别：${formatTime(image.vision_requested_at)}`, 'msgx-muted'));
     });
+    // 使用屏幕上这条记录的完整字段，按当前规则匹配。切换选择后的旧结果不能修改新详情。
+    if (row.keyword_matches?.length && fields.length) {
+      void app.call('messages.detail-marks', {fields: fields.map(el => el.textContent)}).then(marked => {
+        if (disposed || !details.contains(fields[0])) return;
+        marked.forEach((parts, i) => {
+          if (parts.length) fields[i].replaceChildren(markedText(parts));
+        });
+      }).catch(error => {
+        if (details.contains(fields[0])) reportError(error);
+      });
+    }
   }
 
   function renderRelated() {
     relatedNote.textContent = account ? `QQ ${account} · 本人发出、被单独 @ 或引用回复` : '尚未确定当前 QQ 账号';
     fill(relatedGrid, relatedRows.map(row => ({
       id: row.id, cells: [formatTime(row.ts), identityCell('group', row.group_id, groupName(row)), row.relation === 'self' ? '我发出的' : '回复我的',
-        identityCell('sender', row.sender_id, row.sender_name), control(snippet(row), () => select(row))],
+        identityCell('sender', row.sender_id, row.sender_name), keywordExcerpt(row, () => select(row))],
     })), '没有与当前 QQ 相关的消息');
+  }
+
+  function activateActivityRow(gid) {
+    const item = groupDirectory.get(gid);
+    if (!item) return;
+    // 默认展示和下拉选群只决定曲线。只有在榜内再次点同一个群才打开消息。
+    if (lastActivityRow !== gid || group.input.value !== gid) {
+      lastActivityRow = gid;
+      group.input.value = gid;
+      highlight.group = gid;
+      changeFilter();
+      return;
+    }
+    app.state.homeMessages = {...app.state.homeMessages, group: gid, groupLabel: groupName(item), inspectedGroup: gid,
+      sender: null, filter: 'all', pageCursors: [], contextId: null, selectedId: null};
+    void app.navigate('status');
   }
 
   function renderActivity() {
     const groups = activity.groups || [];
     const sorted = ascending ? [...groups].reverse() : groups;
     const trend = activity.trend || {};
-    if (!groupForTrend || !groups.some(row => row.group_id === groupForTrend)) groupForTrend = trend.group_id || '';
+    const selectedGroup = group.input.value || trend.group_id;
+    const hasTrend = !!trend.group_id && trend.group_id === selectedGroup && trend.days === Number(period.input.value);
     activitySummary.textContent = activity.date
       ? `${activity.date} · ${groups.length} 个群 · 今日有效消息 ${groups.reduce((sum, row) => sum + row.count, 0)} 条`
       : '没有可统计的活动记录';
     fill(activityGrid, sorted.map(row => ({
-      id: row.group_id, className: row.group_id === groupForTrend ? 'msgx-selected-row' : '',
+      id: row.group_id, className: row.group_id === selectedGroup ? 'msgx-selected-row' : '',
       cells: [
-        control(groupName(row), () => {
-          groupForTrend = String(row.group_id);
-          group.input.value = groupForTrend;
-          changeFilter();
-        }), row.group_id, row.count, row.count3, row.count7, row.count30,
+        Object.assign(node('button', groupName(row)), {type: 'button', title: `${groupName(row)}（${row.group_id}）· 点一下看趋势，再点看消息`}),
+        row.group_id, row.count, row.count3, row.count7, row.count30,
         Number(row.score).toFixed(2), formatTime(row.last_ts),
       ],
     })), '没有可显示的群');
-    trendLabel.textContent = trend.group_id ? `${trend.group_name || trend.group_id} · 近 ${trend.days} 天` : '';
-    trendCanvas.hidden = !trend.group_id;
-    trendNote.textContent = trend.note || '';
+    const trendName = trend.group_name ? `${trend.group_name}（${trend.group_id}）` : trend.group_id;
+    trendLabel.textContent = hasTrend ? `${trendName} · 近 ${trend.days} 天` :
+      selectedGroup ? `正在读取群 ${selectedGroup} 的活跃趋势…` : '';
+    trendCanvas.hidden = !hasTrend;
+    trendNote.textContent = hasTrend ? trend.note || '' : '';
     if (!trendCanvas.hidden && activeView === 'activity') drawTrend(trendCanvas, trend);
     updateOperationButtons();
   }
@@ -610,7 +722,8 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       nextKeyword.disabled = !result.more;
       fill(keywordGrid, keywordRows.map(row => ({
         id: row.id, className: 'msgx-hit-row',
-        cells: [formatTime(row.ts), keywordExcerpt(row, () => locate(row.id)), keywordLabels(row),
+        cells: [formatTime(row.ts), keywordExcerpt(row, () => locate(row.id,
+          row.keyword_image_id ? `${row.id}:${row.keyword_image_id}` : null)), keywordLabels(row),
           identityCell('group', row.group_id, groupName(row)), identityCell('sender', row.sender_id, row.sender_name)],
       })), '没有关键词命中，可配置普通词或正则表达式');
     } catch (error) {
@@ -693,9 +806,13 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     if (activeView === 'keywords') return loadKeywords(force);
     if (contextId && activeView === 'list') return;
     const pickedGroup = group.input.value;
-    const args = {view: activeView, sender_id: sender?.id || '', limit: Number(limit.value || 200),
+    const offset = pageCursors.length * HOME_PAGE_SIZE;
+    const take = listOnly ? Math.min(HOME_PAGE_SIZE, messageLimit - offset) : messageLimit;
+    const args = {view: activeView, sender_id: sender?.id || '', limit: take,
       images: filter.input.value === 'images', group_id: pickedGroup,
-      activity_group: groupForTrend, activity_days: Number(period.input.value)};
+      activity_group: pickedGroup, activity_days: Number(period.input.value)};
+    if (listOnly && pickedGroup && pickedGroup === inspectedGroup) args.member_history = true;
+    if (pageCursors.length) args.before = pageCursors.at(-1);
     const key = JSON.stringify(args);
     if (pendingKey === key) {
       if (force) refreshQueued = true;
@@ -711,19 +828,34 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       account = data.related_account;
       relatedRows = data.related;
       if (data.activity) activity = data.activity;
-      const choices = [['', '全部群'], ...(data.groups || activity.groups || []).map(row => [row.group_id, row.group_name && row.group_name !== row.group_id ? `${row.group_name}（${row.group_id}）` : String(row.group_id)])];
-      if (pickedGroup && !choices.some(([id]) => id === pickedGroup)) choices.push([pickedGroup, group.input.selectedOptions[0]?.text || pickedGroup]);
+      groupDirectory = new Map((data.groups || activity.groups || []).map(row => [String(row.group_id), row]));
+      const choices = [['', '全部群'], ...Array.from(groupDirectory, ([gid, row]) =>
+        [gid, groupName(row) + (row.group_name && row.group_name !== gid ? `（${gid}）` : '')])];
+      if (activeView !== 'activity' && pickedGroup && !choices.some(([id]) => id === pickedGroup)) {
+        choices.push([pickedGroup, group.input.selectedOptions[0]?.text || pickedGroup]);
+      }
       if (choices.length !== group.input.options.length || choices.some(([value, text], index) =>
         group.input.options[index].value !== value || group.input.options[index].text !== text)) {
         group.input.replaceChildren(...choices.map(([value, text]) => new Option(text, value)));
       }
       group.input.value = [...group.input.options].some(option => option.value === pickedGroup) ? pickedGroup : '';
+      group.input.title = group.input.selectedOptions[0]?.text || '';
+      updateOperationButtons();
       if (activeView === 'activity') renderActivity();
       if (activeView === 'related') renderRelated();
       if (!contextId && activeView === 'list') {
         rows = expandImages(data.items);
         renderMessages();
-        status.textContent = `${data.live ? '实时消息' : '接收服务未运行 · 本地历史'} · ${data.items.length} 条消息`
+        if (listOnly) {
+          nextCursor = offset + data.items.length < messageLimit ? data.next_cursor : null;
+          updatePager();
+        }
+        const departed = groupDirectory.get(pickedGroup)?.departed;
+        const mode = offset || departed ? '历史消息' : data.live ? '实时消息' : '接收服务未运行 · 本地历史';
+        const range = listOnly && messageLimit > HOME_PAGE_SIZE && data.items.length
+          ? `第 ${offset + 1}–${offset + data.items.length} 条 · 范围 ${messageLimit} 条` : `${data.items.length} 条消息`;
+        status.textContent = `${mode} · ${range}` + (departed ? ' · 当前账号已退出该群' : '')
+          + (offset ? ' · 浏览历史时暂停自动刷新' : '')
           + (data.keyword_error ? ` · 关键词配置有误：${data.keyword_error}` : '');
         const refreshed = rows.find(row => row.id === selectedId);
         if (refreshed && JSON.stringify(selectedDetails) !== JSON.stringify(refreshed)) {
@@ -733,7 +865,10 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       }
       if (activeView === 'activity' || activeView === 'related') status.textContent = '';
     } catch (error) {
-      if (!disposed && token === loadVersion) status.textContent = `刷新失败：${error.message || error}`;
+      if (!disposed && token === loadVersion) {
+        status.textContent = `刷新失败：${error.message || error}`;
+        if (activeView === 'activity' && trendCanvas.hidden) trendLabel.textContent = '';
+      }
     } finally {
       if (token === loadVersion) {
         pendingKey = '';
@@ -749,16 +884,34 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     selectedId = null;
     selectedDetails = null;
     keywordOffset = 0;
+    pageCursors.length = 0;
+    nextCursor = null;
+    if (group.input.value !== inspectedGroup) inspectedGroup = '';
+    showLeaveNote('');
+    if (listOnly && group.input.value) initJob();
+    updateOperationButtons();
+    if (listOnly) {
+      messageGrid.wrap.scrollTop = 0;
+      updatePager();
+    }
     backLive.hidden = true;
     renderDetails();
     renderFilters();
+    if (activeView === 'activity') renderActivity();
     refresh(true);
   }
 
   function updateOperationButtons() {
     const running = job?.state === 'running';
     send.disabled = Boolean(operationBusy || running);
-    leave.disabled = Boolean(operationBusy || running || !groupForTrend);
+    const gid = group.input.value;
+    const item = groupDirectory.get(gid);
+    leave.hidden = listOnly && !gid;
+    backActivity.hidden = !listOnly || !gid || inspectedGroup !== gid;
+    leave.textContent = item?.departed ? '已退出' : listOnly ? '退出此群…' : '退出所选群…';
+    leave.disabled = Boolean(operationBusy || running || !item || item.departed);
+    leave.title = !gid ? '先选择一个具体的群' : item?.departed ? '当前账号已退出，历史消息可继续查看' :
+      operationBusy ? '正在核对群操作状态' : running ? '等待当前群操作结束' : `核对并退出 ${item?.group_name || gid}（${gid}）`;
     compose.disabled = Boolean(operationBusy || running);
     stop.disabled = Boolean(operationBusy || !running);
     history.disabled = operationBusy;
@@ -777,6 +930,16 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     fill(results, (job?.groups || []).map(row => ({ id: row.group_id,
       cells: [row.group_name, row.group_id, OPERATION_LABELS[row.state] || row.state, row.error || row.note || row.message_id || ''],
     })), '没有逐群结果');
+    const target = job?.kind === 'leave' ? job.groups[0] : null;
+    if (target && target.group_id === group.input.value && (job.id === observedLeave || running)) {
+      observedLeave = job.id;
+      showLeaveNote(`${target.group_name}（${target.group_id}） · ${job.note || OPERATION_LABELS[target.state] || target.state}`,
+        target.state === 'unknown' || target.state === 'left');
+      if (target.state === 'departed' && refreshedLeave !== job.id) {
+        refreshedLeave = job.id;
+        void refresh(true);
+      }
+    }
     updateOperationButtons();
     if (running && !response.offline) jobTimer = setTimeout(() => loadJob(job.id), 700);
   }
@@ -787,22 +950,29 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     try {
       const response = await app.call('messages.group-status', { job_id: id });
       if (disposed || version !== jobVersion) return;
-      const finishedLeave = job?.id === response.result?.id && job?.state === 'running'
-        && response.result.kind === 'leave' && response.result.groups.some(row => row.state === 'cleaned');
       renderJob(response);
-      if (finishedLeave) changeFilter();
+      if (id && id === observedLeave && !response.result) showLeaveNote('暂未读到本次退群结果，请核对 QQ 或重新同步群列表。', true);
     } catch (error) {
       if (disposed || version !== jobVersion) return;
       operationStatus.textContent = `未能读取群操作结果：${error.message || error}`;
+      if (observedLeave && id === observedLeave) showLeaveNote(operationStatus.textContent, true);
       // 连接失败后仅允许人工读取持久化结果，不擅自重新提交任务。
       job = null;
       updateOperationButtons();
     }
   }
 
+  function showLeaveNote(text, canRead = false) {
+    leaveNote.textContent = text;
+    leaveNote.hidden = !text;
+    readLeave.hidden = !canRead;
+  }
+
   async function showOperation(kind) {
     if (operationBusy || job?.state === 'running') return;
     const broadcast = kind === 'broadcast';
+    const gid = group.input.value, expectedAccount = account;
+    if (!broadcast && (!groupDirectory.has(gid) || groupDirectory.get(gid).departed)) return;
     if (broadcast && !interval.reportValidity()) return;
     if (broadcast && !compose.value.trim()) {
       app.notify('请输入要群发的正文');
@@ -814,13 +984,38 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     clearTimeout(jobTimer);
     updateOperationButtons();
     operationStatus.textContent = '正在核对账号与群范围…';
+    let dialog;
     try {
+      if (!broadcast) {
+        const target = groupDirectory.get(gid);
+        dialog = makeDialog(page, '核对退群信息');
+        dialog.append(node('p', `${groupName(target)}（${gid}）`),
+          node('p', '正在向协议端核对当前 QQ、群成员身份和退出权限…'),
+          control('取消', () => { showLeaveNote('已取消退群预览'); dialog.close(); }));
+        dialog.addEventListener('cancel', () => showLeaveNote('已取消退群预览'), {once: true});
+        dialog.showModal();
+        showLeaveNote('正在核对退群信息…');
+      }
       const response = await app.call('messages.group-preview', broadcast
         ? { kind, text: compose.value, interval_seconds: Number(interval.value) }
-        : { kind, group_id: groupForTrend });
+        : { kind, group_id: gid });
       if (disposed) return;
+      if (!broadcast && !dialog.open) {
+        operationBusy = false;
+        updateOperationButtons();
+        showLeaveNote('已取消退群预览');
+        return;
+      }
       const preview = response.result;
-      const dialog = makeDialog(page, broadcast ? '二次确认群发' : '二次确认退群');
+      if (broadcast) {
+        dialog = makeDialog(page, '二次确认群发');
+      } else {
+        if (preview.history_policy !== 'retain') throw new Error('当前接收服务没有承诺保留历史，请重新打开新版并启动接收服务后再退出。');
+        if (preview.kind !== 'leave' || preview.groups.length !== 1 || String(preview.groups[0].group_id) !== gid ||
+            (expectedAccount && String(preview.account) !== expectedAccount)) throw new Error('待确认的账号或群已变化，请重新预览。');
+        dialog.replaceChildren(node('h2', '二次确认退群'));
+        showLeaveNote('请核对账号和群号后确认');
+      }
       dialog.append(node('p', `操作账号：QQ ${preview.account}`));
       if (preview.excluded.length) dialog.append(node('p', `不在当前账号群列表中：${preview.excluded.join('、')}`, 'msgx-muted'));
       const checkboxes = [];
@@ -838,9 +1033,9 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       } else {
         const target = preview.groups[0];
         dialog.append(node('h3', `${target.group_name}（${target.group_id}）`),
-          node('p', `退出后清理本地该群全部账号的消息（当前 ${preview.message_count} 条）及 OCR、图片语义记录。已生成的报告、批注、费用记录和原图继续保留。`));
+          node('p', `确认后将通过 QQ 协议退出该群。当前账号标记为「已退出」，本机的 ${preview.message_count} 条历史消息、图片与 OCR、报告及批注继续保留。`));
       }
-      const ack = toggle(broadcast ? '我已核对账号、勾选的全部群号与正文' : '我已核对账号、群号及清理范围');
+      const ack = toggle(broadcast ? '我已核对账号、勾选的全部群号与正文' : '我已核对退出的账号和群号');
       const actions = node('div', null, 'toolbar msgx-toolbar');
       const chosen = () => checkboxes.filter(input => input.checked).map(input => input.value);
       let submitting = false;
@@ -850,7 +1045,11 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
         submitting = true;
         submit.disabled = true;
         dialog.close();
-        switchView('broadcast');
+        if (broadcast) switchView('broadcast');
+        else {
+          observedLeave = preview.token;
+          showLeaveNote('正在提交退群并等待 QQ 确认…');
+        }
         operationStatus.textContent = '正在执行已确认的群操作…';
         try {
           const body = { token: preview.token, confirmed: true };
@@ -859,11 +1058,11 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
           if (disposed) return;
           if (result.preference_warning) app.notify(result.preference_warning);
           renderJob(result);
-          if (job?.kind === 'leave' && job.groups.some(row => row.state === 'cleaned')) changeFilter();
         } catch (error) {
           if (!disposed) {
             operationStatus.textContent = `提交结果需核对：${error.message || error}`;
-            app.notify('请读取最近操作记录核对执行结果');
+            if (broadcast) app.notify('请读取最近操作记录核对执行结果');
+            else showLeaveNote(operationStatus.textContent, true);
           }
         } finally {
           operationBusy = false;
@@ -873,7 +1072,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
       function updateSelection() {
         const count = chosen().length;
         submit.disabled = !ack.input.checked || (broadcast && !count);
-        submit.textContent = broadcast ? `确认发送至 ${count} 个群` : '确认退出并清理消息';
+        submit.textContent = broadcast ? `确认发送至 ${count} 个群` : '确认退出该群';
       }
       ack.input.onchange = updateSelection;
       for (const input of checkboxes) input.onchange = () => {
@@ -887,22 +1086,46 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
         if (!submitting) {
           operationBusy = false;
           operationStatus.textContent = '已取消群操作';
+          if (!broadcast) showLeaveNote('已取消退群');
           updateOperationButtons();
         }
       }, { once: true });
       updateSelection();
-      dialog.showModal();
+      if (broadcast) dialog.showModal();
     } catch (error) {
+      if (disposed) return;
       operationBusy = false;
       operationStatus.textContent = error.message || String(error);
+      if (!broadcast) {
+        if (dialog?.open) {
+          showLeaveNote(operationStatus.textContent);
+          dialog.replaceChildren(node('h2', '退群预览未完成'), node('p', operationStatus.textContent), control('关闭', () => dialog.close()));
+        } else if (dialog && !dialog.isConnected) {
+          showLeaveNote('已取消退群预览');
+          return;
+        } else showLeaveNote(operationStatus.textContent);
+      }
       updateOperationButtons();
-      reportError(error);
+      if (broadcast) reportError(error);
     }
   }
 
   filter.input.onchange = changeFilter;
-  group.input.onchange = () => { highlight.group = group.input.value; changeFilter(); };
-  limit.onchange = changeFilter;
+  group.input.onchange = () => {
+    lastActivityRow = '';
+    highlight.group = group.input.value;
+    changeFilter();
+  };
+  limit.onchange = () => {
+    const value = limit.valueAsNumber;
+    if (!Number.isSafeInteger(value) || value < 1 || (!listOnly && value > HOME_PAGE_SIZE)) {
+      limit.value = messageLimit;
+      app.notify(listOnly ? '条数须为正整数。' : `请输入 1 至 ${HOME_PAGE_SIZE} 之间的条数。`);
+      return;
+    }
+    messageLimit = value;
+    changeFilter();
+  };
   switchView(activeView, false);
   renderFilters();
   renderDetails();
@@ -910,19 +1133,23 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   void refresh().then(() => {
     if (!disposed && saved.contextId) return locate(saved.contextId, saved.selectedId);
   });
-  const timer = setInterval(() => {
-    if (auto.input.checked && (liveAvailable || app.receiverRunning?.()) && !contextId && !document.hidden) {
+  const poll = () => {
+    if (auto.input.checked && (liveAvailable || app.receiverRunning?.()) && !contextId && !pageCursors.length && !document.hidden) {
       refresh();
     }
-  }, 3000);
+  };
+  document.addEventListener('visibilitychange', poll);
+  const timer = setInterval(poll, 3000);
   return () => {
     app.state[stateKey] = {
-      activeView, contextId, selectedId, trend: groupForTrend, ascending, keywordOffset,
-      filter: filter.input.value, group: group.input.value, sender, auto: auto.input.checked,
-      limit: limit.value, period: period.input.value, draft: compose.value, interval: interval.value, imageBusy,
+      activeView, contextId, selectedId, ascending, keywordOffset,
+      filter: filter.input.value, group: group.input.value, groupLabel: group.input.selectedOptions[0]?.text,
+      inspectedGroup, sender, auto: auto.input.checked,
+      limit: messageLimit, pageCursors, period: period.input.value, draft: compose.value, interval: interval.value, imageBusy,
     };
     disposed = true;
     clearInterval(timer);
+    document.removeEventListener('visibilitychange', poll);
     clearTimeout(jobTimer);
     app.setInspector?.(null);
     page.remove();

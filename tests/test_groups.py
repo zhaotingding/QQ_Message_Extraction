@@ -68,9 +68,9 @@ check("老行属主为空（未知，不当成别人的群）",
 
 print("\n=== 属主写入：空属主不覆盖已知属主 ===")
 st = new_store()
-st.upsert_group("200", "AI 群", "1443685390")
+st.upsert_group("200", "AI 群", "1000002")
 st.upsert_group("200", "", "")  # 拿不到 get_login_info 的情形
-check("已知属主被保住", st.groups_with_owner()[0]["bot_uin"] == "1443685390",
+check("已知属主被保住", st.groups_with_owner()[0]["bot_uin"] == "1000002",
       st.groups_with_owner()[0]["bot_uin"])
 st.upsert_group("200", "", "999")
 check("有属主时可以改写（换账号登录后要能纠正）",
@@ -112,8 +112,8 @@ st = new_store()
 st.upsert_group("1", "有消息的群", "111")
 st.upsert_group("2", "空群", "222")
 st.insert_message(msg("1", "m1"), "有消息的群", "111")
-pipe = SimpleNamespace(store=st, target_account="111", activity_revision=0, login_uin=AsyncMock(return_value="111"),
-                       call_action=AsyncMock(return_value=[]))  # 模拟协议暂时返回空群列表。
+pipe = SimpleNamespace(store=st, target_account="111", activity_revision=0, ws_conns=[SimpleNamespace(closed=False)],
+                       call_action=AsyncMock(side_effect=[{"user_id": "111"}, []]))
 result = asyncio.run(ProtocolSession.refresh_group_names(pipe, prune=True))
 check("空协议列表不会删除任何已有群", set(st.group_names()) == {"1", "2"})
 check("空协议列表如实返回零个群且无删除", result["count"] == 0 and result["deleted"] == [])
@@ -151,29 +151,7 @@ with patch("msgx.message_store.time.time", return_value=hour_start + 1800), \
 check("取中位数（不被某天刷屏抬高）", base == 2, str(base))
 check("其它小时没有基线 ⇒ 0（深夜不误报的前提）", empty_hour == 0, str(empty_hour))
 
-print("\n=== 协议端脚本解析：重启脚本 ===")
 from msgx import napcat  # noqa: E402
-from msgx.napcat import restart_script  # noqa: E402
-
-check("未配置时返回 None", restart_script({}) is None)
-check("相对路径拼到项目根",
-      str(restart_script({"napcat": {"restart_script": "tools/x.bat"}})).endswith("tools\\x.bat")
-      or str(restart_script({"napcat": {"restart_script": "tools/x.bat"}})).endswith("tools/x.bat"),
-      str(restart_script({"napcat": {"restart_script": "tools/x.bat"}})))
-check("绝对路径原样返回",
-      str(restart_script({"napcat": {"restart_script": "D:\\a\\b.bat"}})) == "D:\\a\\b.bat")
-check("默认配置里指向 tools/重启协议端.bat",
-      str(restart_script({"napcat": {"restart_script": "tools/重启协议端.bat"}})).endswith("重启协议端.bat"))
-
-print("\n=== 重置协议端：不合格的输入必须在提权之前就被挡下 ===")
-# 这些分支都能**在不弹 UAC、不动任何进程**的前提下走完 —— 正好适合做回归。
-# 一旦有人把校验挪到提权之后，「点了没反应」这类悬案就会回来。
-r1 = napcat.restart({})
-check("没配 restart_script ⇒ 明确报错",
-      r1["ok"] is False and "restart_script" in r1["error"], r1["error"])
-r2 = napcat.restart({"napcat": {"restart_script": "tools/重启协议端.bat", "dir": "Z:/__msgx_nope__"}})
-check("NapCat 目录里没有 launcher.bat ⇒ 拒绝（宁可报错，也不能悄悄拉起另一个 NapCat）",
-      r2["ok"] is False and "launcher.bat" in r2["error"], r2["error"])
 
 print("\n=== 上游健康：qq_msg_db_age 不猜 ===")
 import os  # noqa: E402

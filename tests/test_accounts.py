@@ -116,7 +116,8 @@ class AccountTests(unittest.TestCase):
 
     def test_target_account_rejects_other_account_without_overwriting_state(self):
         cfg = apply_to_config(DEFAULTS, {'qq_account': '222'})
-        cfg['app']['db_path'] = str(self.db)
+        cfg['app'].update(db_path=str(self.db), media_dir=str(self.db.parent / 'media'),
+                          report_dir=str(self.db.parent / 'reports'))
         cfg['llm']['enabled'] = False
         with patch('msgx.pipeline.api_key', return_value=''):
             pipe = Pipeline(cfg)
@@ -158,7 +159,7 @@ class AccountTests(unittest.TestCase):
         }[path]
         with patch.object(napcat, '_WebUI', return_value=client), \
                 patch.object(napcat, 'preflight', return_value={'ok': False}), \
-                patch.object(napcat, 'restart') as force:
+                patch.object(napcat, '_shell_execute_runas') as force:
             result = napcat.restart_target({'napcat':{'dir':'mock','account':'222'}})
         self.assertFalse(result['ok'])
         self.assertFalse(any('RestartNapCat' in c.args[0] for c in client.call.call_args_list))

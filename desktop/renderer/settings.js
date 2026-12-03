@@ -2,6 +2,7 @@ import { el as make } from './controls.js';
 import { decorateAction, glyph } from './workbench.js';
 
 const apiFields = [
+  ['account_label', '账户备注（自己辨认密钥归属）'],
   ['provider', '服务平台'], ['base_url', 'API 基础地址'], ['model', '模型'],
   ['protocol', '接口格式', ['responses']],
   ['reasoning', '思考强度', ['none', 'low', 'medium', 'high', 'xhigh', 'max']],
@@ -59,6 +60,7 @@ export function mount(container, app) {
   let busy = false;
   let view;
   const drafts = new Map();
+  let imported = null;
   let category = app.state.settingsCategory || 'connection';
   let groupsLoaded = false;
   let groupsRequest = 0;
@@ -131,13 +133,16 @@ export function mount(container, app) {
   let keyRequest = 0;
 
   function refreshProfiles(imageChoice = view.imageProfile) {
-    const entries = Object.entries(view.profiles).map(([id, value]) => [id, `${value.provider} / ${value.model} [${id}]`]);
+    const entries = Object.entries(view.profiles).map(([id, value]) => [id,
+      [value.account_label, `${value.provider} / ${value.model} [${id}]`].filter(Boolean).join(' · ')]);
     options(profile, entries, view.active);
     options(imageProfile, [['', '跟随摘要 API'], ...entries], Object.hasOwn(view.profiles, imageChoice) ? imageChoice : '');
-    profileLocation.textContent = `摘要与提示词使用 ${view.active}。图片分析使用 ${view.imageProfile || view.active}。`;
+    const bound = id => [view.profiles[id]?.account_label, '[' + id + ']'].filter(Boolean).join(' ');
+    profileLocation.textContent = `已保存的用途绑定：摘要／提示词 ${bound(view.active)}，图片 ${bound(view.imageProfile || view.active)}。`;
   }
 
   function showProfile(imageChoice) {
+    imported = null;
     refreshProfiles(imageChoice);
     const draft = drafts.get(view.active);
     setFields(profileInputs, draft?.fields || view.profiles[view.active]);
@@ -149,6 +154,13 @@ export function mount(container, app) {
 
   async function updateKey() {
     const seq = ++keyRequest;
+    keyStatus.title = '';
+    if (imported) {
+      const locator = profileInputs.base_url.value.trim() === imported.profile.base_url ? imported.target : '保存后按新地址定位';
+      const hint = imported.fingerprint ? ' · 导出时指纹 ' + imported.fingerprint : '';
+      keyStatus.textContent = `导入草稿 [${imported.id}]${hint} · Windows 凭据管理器（当前用户）→ ${locator}。保存 API 参数后生效。`;
+      return;
+    }
     if (secret.value.trim()) {
       keyStatus.textContent = '有未保存的新密钥。';
       return;
@@ -156,8 +168,8 @@ export function mount(container, app) {
     try {
       const result = await app.call('settings.key.status', credentialsArgs());
       if (seq === keyRequest && !disposed) {
-        keyStatus.textContent = result.configured ? '密钥已保存到 Windows 凭据管理器。' : '此地址尚未配置密钥。';
-        keyStatus.title = `Windows 凭据 ${result.target}`;
+        const state = result.configured ? '已保存密钥 · 指纹 ' + result.fingerprint : '此档案和地址尚未配置密钥';
+        keyStatus.textContent = `${state}。Windows 凭据管理器（当前用户）→ ${result.target}`;
       }
     } catch (error) {
       if (seq === keyRequest && !disposed) keyStatus.textContent = `读取密钥状态失败：${error.message}`;
@@ -165,6 +177,7 @@ export function mount(container, app) {
   }
 
   function rememberProfile() {
+    if (imported) return;
     drafts.set(view.active, { fields: readFields(profileInputs), key: secret.value });
   }
 
@@ -191,6 +204,7 @@ export function mount(container, app) {
         notify(`已新增配置 ${view.active}，可单独设置密钥。`);
       }),
       button('删除此配置', async () => {
+        if (imported) { notify('请先保存导入档案，或重新加载以放弃草稿。'); return; }
         const id = view.active;
         if (!await app.confirm('删除 API 配置', `删除 ${id}？历史用量、系统凭据及在途任务快照会保留。此配置上的图片分析将改为跟随摘要。`)) return;
         Object.assign(view, await app.call('settings.profile.delete', { id }));
@@ -198,42 +212,51 @@ export function mount(container, app) {
         showProfile(imageProfile.value === id ? '' : imageProfile.value);
         notify(`已删除配置 ${id}。`);
       })),
-    make('div', { className: 'settings-grid' }, ...apiFields.slice(0, 8).map(([key, label]) => field(label, profileInputs[key]))),
+    make('div', { className: 'settings-grid' }, ...apiFields.slice(0, 9).map(([key, label]) => field(label, profileInputs[key]))),
     make('details', {className: 'settings-advanced'}, make('summary', {}, '计费与价格估算'),
-      make('div', {className: 'settings-grid'}, ...apiFields.slice(8).map(([key, label]) => field(label, profileInputs[key])))),
+      make('div', {className: 'settings-grid'}, ...apiFields.slice(9).map(([key, label]) => field(label, profileInputs[key])))),
     row(
       button('保存 API 参数', async () => {
-        Object.assign(view, await app.call('settings.profile.save', { id: view.active, profile: readFields(profileInputs) }));
+        const action = imported ? 'settings.profile.restore' : 'settings.profile.save';
+        Object.assign(view, await app.call(action, { id: imported?.id || view.active, profile: readFields(profileInputs),
+          fingerprint: imported?.fingerprint || '' }));
+        imported = null;
         drafts.delete(view.active);
         refreshProfiles(imageProfile.value);
         setFields(profileInputs, view.profiles[view.active]);
         void updateKey();
-        notify('API 参数已保存。');
+        notify(`API 参数已保存，当前摘要档案 [${view.active}]。`);
       }),
       button('导入 YAML', async () => {
         const path = await app.call('desktop.pickFile', { kind: 'api' });
         if (!path) return;
-        setFields(profileInputs, await app.call('settings.api.import', { path }));
+        const file = await app.call('settings.api.import', { path });
+        rememberProfile();
+        imported = file;
+        setFields(profileInputs, file.profile);
         secret.value = '';
         void updateKey();
-        notify('API 参数已载入，保存后生效。');
+        notify(file.legacy ? '旧文件只有参数，已载入独立草稿。填写账户备注，保存后为它配置密钥。'
+          : `已载入档案 [${file.id}]，保存后使用该档案和地址对应的本机凭据。`);
       }),
       button('导出 YAML', async () => {
+        if (imported) { notify('请先保存导入档案并核对本机密钥，再导出。'); return; }
         const path = await app.call('desktop.saveFile', { kind: 'api' });
         if (!path) return;
-        await app.call('settings.api.export', { path, profile: readFields(profileInputs) });
-        notify('已导出公开 API 参数。');
+        await app.call('settings.api.export', { path, id: view.active, profile: readFields(profileInputs) });
+        notify('已导出 API 参数、账户备注和 Windows 凭据引用。');
       })),
     field('新密钥', secret), keyStatus,
     row(
       button('保存 / 替换密钥', async () => {
-        const result = await app.call('settings.key.save', { ...credentialsArgs(), key: secret.value });
+        if (imported) { notify('请先保存导入档案的 API 参数，再为它保存密钥。'); return; }
+        await app.call('settings.key.save', { ...credentialsArgs(), key: secret.value });
         secret.value = '';
-        ++keyRequest;
-        keyStatus.textContent = `已保存到 Windows 凭据 ${result.target}`;
+        await updateKey();
         notify('已保存密钥，可在实际调用中验证。');
       }),
       button('删除此地址的密钥', async () => {
+        if (imported) { notify('请先保存导入档案，或重新加载以放弃草稿。'); return; }
         if (!await app.confirm('删除 API 密钥', `删除配置 ${view.active} 当前已保存地址的 Windows 凭据？`)) return;
         await app.call('settings.key.delete', credentialsArgs());
         secret.value = '';
@@ -296,22 +319,16 @@ export function mount(container, app) {
   const [imageEnabled, imageToggle] = check('评分达阈值后，等待 15 分钟自动分析');
   const imageInputs = Object.fromEntries(imageFields.map(([key]) => [key, make('input', { type: 'number', step: key === 'daily_budget_cny' ? 'any' : '1' })]));
   const imageStatus = explain('启动接收服务后显示图片队列状态。');
-  let readingHealth = false;
-  async function readHealth() {
-    if (disposed || readingHealth || container.hidden || !['images','reports'].includes(category)) return;
-    readingHealth = true;
-    try {
-      const { health, serviceRunning } = await app.call('status.read');
-      if (!disposed) {
-        imageStatus.textContent = health.image_analysis?.message || (serviceRunning ? '图片队列状态暂不可用。' : '启动接收服务后显示图片队列状态。');
-        if (!busy && health.prompt_evolution) showPrompt(health.prompt_evolution);
-      }
-    } catch (error) {
-      if (!disposed) imageStatus.textContent = `读取图片队列失败：${error.message}`;
-    } finally {
-      readingHealth = false;
+  app.settingsHealth = (state, error) => {
+    if (disposed || document.hidden || container.hidden || !['images','reports'].includes(category)) return;
+    if (error) {
+      imageStatus.textContent = '读取图片队列失败：' + error.message;
+      return;
     }
-  }
+    const { health, serviceRunning } = state;
+    imageStatus.textContent = health.image_analysis?.message || (serviceRunning ? '图片队列状态暂不可用。' : '启动接收服务后显示图片队列状态。');
+    if (!busy && health.prompt_evolution) showPrompt(health.prompt_evolution);
+  };
   const image = section('图片分析规则',
     field('图片分析配置', imageProfile), imageToggle,
     make('div', { className: 'settings-grid' }, ...imageFields.map(([key, label]) => field(label, imageInputs[key]))),
@@ -494,7 +511,6 @@ export function mount(container, app) {
     content.scrollTop = 0;
     actions.hidden = !['reports','connection','reception'].includes(category);
     if (view && category === 'reception') void loadGroupChoices();
-    if (view) void readHealth();
   }
   const noMatches = explain('没有匹配的设置');
   noMatches.hidden = true;
@@ -511,8 +527,7 @@ export function mount(container, app) {
   page.replaceChildren(rail, content);
   showCategory(category);
   void perform(load, { loading: true });
-  const healthTimer = setInterval(readHealth, 3000);
-  return () => { disposed = true; clearInterval(healthTimer); };
+  return () => { disposed = true; delete app.settingsHealth; };
 }
 
 function editRules(view, app, notify) {

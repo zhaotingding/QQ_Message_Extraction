@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-from pathlib import Path
+from msgx.runtime_paths import open_path
 
 APP_TITLE = "消息萃取 msgx"
 
@@ -27,9 +27,3 @@ def open_url(url: str) -> None:
         os.startfile(url)  # type: ignore[attr-defined]
     else:
         subprocess.Popen(["xdg-open", url])
-
-def open_path(path: Path) -> None:
-    if os.name == "nt":
-        os.startfile(str(path))  # type: ignore[attr-defined]
-    else:
-        subprocess.Popen(["xdg-open", str(path)])

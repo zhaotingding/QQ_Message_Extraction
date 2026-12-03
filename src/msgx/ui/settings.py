@@ -12,7 +12,7 @@ from .. import prefs as prefs_mod
 from .. import api_settings, credentials, security, yaml_config
 from ..config import abs_path
 from ..store import Store
-from ..summarize import DEFAULT_DIGEST_PROMPT, DIGEST_DEFAULT_CHARS
+from ..summarize import DEFAULT_DIGEST_PROMPT, DIGEST_DEFAULT_CHARS, resolve_digest_prompt, stored_digest_prompt
 from ..message_keywords import compile_rules
 from ..local_client import request_json
 from .common import FONT
@@ -54,7 +54,8 @@ class SettingsPage:
         ttk.Button(selector, text="以当前参数新增配置", command=self.add_api_profile).pack(side="left")
         ttk.Button(selector, text="删除此配置", command=self.delete_api_profile).pack(side="left", padx=5)
         self.v_api = {}
-        fields = [("provider", "服务平台"), ("base_url", "API 基础地址"), ("model", "模型（当前配置）"),
+        fields = [("account_label", "账户备注（自己辨认密钥归属）"), ("provider", "服务平台"),
+                  ("base_url", "API 基础地址"), ("model", "模型（当前配置）"),
                   ("protocol", "接口格式"), ("reasoning", "思考强度"),
                   ("service_tier", "OpenAI 服务档位"),
                   ("context_tokens", "上下文 Token 上限"), ("max_output_tokens", "输出 Token 上限"),
@@ -343,7 +344,8 @@ class SettingsPage:
     def _summary_options(self) -> dict:
         """仅使用已保存的设置，生成过程中编辑提示词不会改变当前请求。"""
         config = self.cfg.get("summary", {})
-        prompt = str(self.prefs.get("summary_prompt") or config.get("prompt") or DEFAULT_DIGEST_PROMPT)
+        base_prompt = self.cfg.get("_base_summary_prompt", config.get("prompt"))
+        prompt = resolve_digest_prompt(self.prefs.get("summary_prompt") or base_prompt)
         try:
             chars = int(self.prefs.get("summary_target_chars") or config.get("target_chars") or DIGEST_DEFAULT_CHARS)
         except (TypeError, ValueError):
@@ -373,14 +375,19 @@ class SettingsPage:
         account = self.v_qq_account.get().strip()
         if account and (not account.isascii() or not account.isdigit() or account == "0"):
             raise ValueError("目标 QQ 号必须为非零数字账号")
-        profile = api_settings.validate({key: var.get() for key, var in self.v_api.items()})
+        # 导入草稿须显式保存，保存别的设置或启动服务仍使用原档案。
+        profile = (self._api_profiles[self._api_selected] if self._api_import else
+                   api_settings.validate({key: var.get() for key, var in self.v_api.items()}))
         return {
             **self.prefs,
             **self.automation.collect(),
             "api": profile,
             "api_profiles": {**self._api_profiles, self._api_selected: profile},
             "active_api_profile": self._api_selected,
-            "summary_prompt": self.txt_summary_prompt.get("1.0", "end").strip(),
+            "summary_prompt": stored_digest_prompt(
+                self.txt_summary_prompt.get("1.0", "end"),
+                self.cfg.get("_base_summary_prompt", self.cfg.get("summary", {}).get("prompt")),
+            ),
             "summary_target_chars": target_chars,
             "groups": groups,
             "filters": {
@@ -457,11 +464,14 @@ class SettingsPage:
 
     def _refresh_api_selector(self) -> None:
         self.api_selector.configure(values=[
-            f"{p['provider']} / {p['model']} [{name}]" for name, p in self._api_profiles.items()])
+            " · ".join(filter(None, (p.get("account_label"), f"{p['provider']} / {p['model']} [{name}]")))
+            for name, p in self._api_profiles.items()])
         self.api_selector.current(list(self._api_profiles).index(self._api_selected))
 
 
     def _remember_api_draft(self) -> None:
+        if self._api_import:
+            return
         self._api_drafts[self._api_selected] = {key: var.get() for key, var in self.v_api.items()}
         self._api_key_drafts[self._api_selected] = self.v_api_key.get()  # 密钥草稿只留内存且按配置隔离。
 
@@ -478,15 +488,22 @@ class SettingsPage:
 
 
     def save_api_profile(self) -> bool:
+        ident = self._api_import["id"] if self._api_import else self._api_selected
+        fields = {key: var.get() for key, var in self.v_api.items()}
         try:
-            profile = api_settings.validate({key: var.get() for key, var in self.v_api.items()})
-        except ValueError as exc:
+            profile = (api_settings.restored_profile(self._api_profiles, ident, fields, self._api_import["fingerprint"])
+                       if self._api_import else api_settings.validate(fields))
+        except (ValueError, credentials.CredentialError) as exc:
             self._settings_feedback(f"API 参数有误：{exc}；未保存")
             return False
-        profiles = {**self._api_profiles, self._api_selected: profile}
-        if not self._persist_api_catalog(profiles, self._api_selected):
+        profiles = {**self._api_profiles, ident: profile}
+        removed = self.prefs.get("deleted_api_profiles", [])
+        changes = {"deleted_api_profiles": [name for name in removed if name != ident]} if ident in removed else {}
+        if not self._persist_api_catalog(profiles, ident, **changes):
             return False
+        self._api_selected, self._api_import = ident, None
         self._api_drafts.pop(self._api_selected, None)
+        self.v_api["account_label"].set(profile["account_label"])
         self.v_api["protocol"].set(profile["protocol"])
         self._refresh_api_selector()
         self._api_key_status()
@@ -496,6 +513,9 @@ class SettingsPage:
 
 
     def save_api_key(self) -> bool:
+        if self._api_import:
+            self._settings_feedback("请先保存导入档案的 API 参数，再为它保存密钥")
+            return False
         key = self.v_api_key.get().strip()
         if not key:
             self._settings_feedback("没有输入新密钥；已有密钥未更改")
@@ -517,6 +537,7 @@ class SettingsPage:
 
 
     def _show_api_profile(self, active: str) -> None:
+        self._api_import = None
         self._api_selected = active
         self._refresh_api_selector()
         draft = self._api_drafts.get(active, self._api_profiles[active])
@@ -562,6 +583,9 @@ class SettingsPage:
 
 
     def delete_api_profile(self) -> None:
+        if self._api_import:
+            self._settings_feedback("请先保存导入档案，或重新加载以放弃草稿")
+            return
         selected = self._api_selected
         if len(self._api_profiles) <= 1:
             self._settings_feedback("至少保留一个 API 配置，当前配置未删除")
@@ -586,13 +610,18 @@ class SettingsPage:
 
     def _api_key_status(self) -> None:
         self._api_location_status()
+        if self._api_import:
+            fingerprint = self._api_import["fingerprint"]
+            hint = f" · 导出时指纹 {fingerprint}" if fingerprint else ""
+            self.v_api_key_status.set(f"导入草稿 [{self._api_import['id']}]{hint}，保存 API 参数后生效")
+            return
         if self.v_api_key.get().strip():
             self.v_api_key_status.set("新密钥尚未保存；点击下方「保存 / 替换密钥」后生效")
             self.v_api_feedback.set("新密钥待保存；此前的保存结果不代表本次输入已保存")
             return
         try:
-            present = bool(credentials.read(api_settings.endpoint(self.v_api["base_url"].get()), profile_id=self._api_selected))
-            self.v_api_key_status.set("已配置（Windows 凭据管理器）" if present else "此地址未配置密钥")
+            key = credentials.read(api_settings.endpoint(self.v_api["base_url"].get()), profile_id=self._api_selected)
+            self.v_api_key_status.set(f"已配置（Windows 凭据管理器）· 指纹 {credentials.fingerprint(key)}" if key else "此地址未配置密钥")
         except (ValueError, credentials.CredentialError):
             self.v_api_key_status.set("无法读取密钥或地址无效")
 
@@ -602,18 +631,22 @@ class SettingsPage:
         config = Path(self.config_path) if self.config_path else local if local.exists() else self.ui_dir.parent / "config.yaml"
         active = self.prefs.get("active_api_profile", self.cfg.get("active_api_profile", "openai"))
         image = self.prefs.get("image_api_profile", self.cfg.get("media", {}).get("image_api_profile", "")) or active
+        editing = self._api_import["id"] if self._api_import else self._api_selected
         try:
-            target = credentials.target_name(self.v_api["base_url"].get(), self._api_selected)
+            target = credentials.target_name(self.v_api["base_url"].get(), editing)
         except ValueError:
             target = "地址无效，尚无可定位凭据"
         self.v_api_locations.set(
             f"主配置：{config.resolve()}\n个人配置：{self.prefs_file.resolve()}\n"
-            f"已保存 {len(self._api_profiles)} 套 API 参数；正在编辑：{self._api_selected}\n"
+            f"已保存 {len(self._api_profiles)} 套 API 参数；正在编辑：{editing}\n"
             f"用途绑定：摘要／提示词更新共用 {active}；图片分析使用 {image}\n"
             f"密钥不在 YAML 文件中：Windows 凭据管理器（当前登录用户）→ {target}")
 
 
     def delete_api_key(self) -> None:
+        if self._api_import:
+            self._settings_feedback("请先保存导入档案，或重新加载以放弃草稿")
+            return
         try:
             credentials.delete(api_settings.endpoint(self.v_api["base_url"].get()), profile_id=self._api_selected)
             self._api_key_drafts.pop(self._api_selected, None)
@@ -630,27 +663,36 @@ class SettingsPage:
             self._settings_feedback("已取消导入，配置未更改")
             return
         try:
-            profile = api_settings.validate(yaml_config.read(path))
+            file = api_settings.import_document(yaml_config.read(path))
+            self._remember_api_draft()
+            self._api_import = file
             for key, var in self.v_api.items():
-                var.set(str(profile[key]))
+                var.set(str(file["profile"][key]))
             self.v_api_key.set("")
             self._api_key_status()
-            self._settings_feedback("API 配置已载入，点击保存后生效；密钥需单独配置")
+            note = "旧文件只有参数，已载入独立草稿。请填写账户备注" if file["legacy"] else f"已载入档案 [{file['id']}]"
+            self._settings_feedback(note + "，点击「保存 API 参数」后生效")
         except (OSError, ValueError, TypeError):
             self._settings_feedback("导入失败：配置格式无效或含不允许的字段；请勿在配置文件中填写密钥")
 
 
     def export_api_config(self) -> None:
+        if self._api_import:
+            self._settings_feedback("请先保存导入档案并核对本机密钥，再导出")
+            return
         try:
-            profile = api_settings.validate({key: var.get() for key, var in self.v_api.items()})
+            fields = {key: var.get() for key, var in self.v_api.items()}
+            profile = api_settings.export_document(self._api_profiles, self._api_selected, fields)
             path = filedialog.asksaveasfilename(defaultextension=".yaml", initialfile="api-config.yaml",
                                               filetypes=[("YAML API 配置", "*.yaml")])
             if path:
                 Path(path).write_text(yaml_config.dumps(profile), encoding="utf-8", newline="\n")
-                self._settings_feedback("API 配置已导出，不含密钥")
+                self._settings_feedback("已导出 API 参数、账户备注和 Windows 凭据引用")
             else:
                 self._settings_feedback("已取消导出，未写入文件")
-        except (OSError, ValueError):
+        except ValueError as exc:
+            self._settings_feedback(f"导出失败：{exc}")
+        except (OSError, credentials.CredentialError):
             self._settings_feedback("导出失败：请检查配置或文件写入权限")
 
 
@@ -734,7 +776,8 @@ class SettingsPage:
             if running:
                 try:
                     fetched = request_json(port, "/groups/refresh", method="POST",
-                                           query={"prune": 1} if prune else None, timeout=20)
+                                           query={"prune": 1} if prune else None, timeout=20,
+                                           token=str(self.cfg["onebot"].get("access_token") or ""))
                 except Exception:
                     pass  # 完成时明确标注回退本地库，不能把清理未确认显示为成功。
             try:

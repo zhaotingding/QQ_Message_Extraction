@@ -43,13 +43,15 @@ let readingService = false
 
 // 运行状态页已有轮询，离开后由工作台继续刷新图标。
 async function refreshServiceLight() {
-  if (!active || active === 'status' || readingService) return
+  if (document.hidden || !active || active === 'status' || readingService) return
   readingService = true
   try {
     const state = await app.call('status.read')
     if (active !== 'status') app.updateServiceStatus(state)
+    if (active === 'settings') app.settingsHealth?.(state)
   } catch (error) {
     if (active !== 'status') app.updateServiceStatus(null, error)
+    if (active === 'settings') app.settingsHealth?.(null, error)
   } finally {
     readingService = false
   }
@@ -94,21 +96,25 @@ async function show(key, record = true) {
   }
 }
 
-window.msgx.onClose(async ({ forUpdate } = {}) => {
+window.msgx.onClose(async ({ forUpdate, attempt } = {}) => {
   try {
     if (switching) throw new Error('页面正在切换，请稍后关闭。')
     if (!forUpdate) {
       const status = await app.call('status.read')
-      if (status.serviceRunning && !(await app.confirm('接收服务仍在运行', '停止接收服务并关闭界面？'))) {
-        await app.call('desktop.cancelClose')
-        return
+      if (status.serviceRunning) {
+        if (!(await app.call('desktop.closePrompt', { attempt, waiting: true }))) return
+        if (!(await app.confirm('接收服务仍在运行', '停止接收服务并关闭界面？'))) {
+          await app.call('desktop.cancelClose', { attempt })
+          return
+        }
+        await app.call('desktop.closePrompt', { attempt, waiting: false })
       }
     }
     if (active === 'reader') await mounted.get(active)?.cleanup?.({ keepMounted: true })
-    await app.call('desktop.finishClose')
+    await app.call('desktop.finishClose', { attempt })
   } catch (error) {
     app.notify(error.message)
-    await app.call('desktop.cancelClose')
+    await app.call('desktop.cancelClose', { attempt, error: error.message })
   }
 })
 
@@ -121,6 +127,7 @@ async function main() {
     showFirstRun(app)
   }
   await show('status')
+  document.addEventListener('visibilitychange', refreshServiceLight)
   setInterval(refreshServiceLight, 2000)
 }
 

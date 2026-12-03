@@ -1,5 +1,6 @@
 import {el} from "./controls.js";
 import {topicReader} from "./topics.js";
+import {reportFrame, showEdition} from "./report-frame.js";
 
 const readStates = {unread: "未读", skimmed: "粗读", deep: "精读"};
 const reportKinds = {daily: "日报", weekly: "周报", monthly: "月报"};
@@ -11,6 +12,8 @@ export function mount(container, app) {
     const reportList = el("div", {className: "reader-list"});
     const outline = el("nav", {className: "reader-outline", ariaLabel: "主题目录"});
     const article = el("article", {className: "reader-article", ariaLabel: "摘要正文"});
+    const preview = reportFrame("周期报告图文版");
+    let visual = app.state.readerMode !== "text";
     const meta = el("p", {className: "reader-meta"});
     const location = el("p", {className: "reader-location"});
     const historyStatus = el("p", {className: "reader-meta", textContent: "正在读取…"});
@@ -73,17 +76,20 @@ export function mount(container, app) {
     const stop = btn("停止", () => guarded(stopVoice));
     const markButtons = [["underline", "下划线"], ["blue", "蓝色重点"], ["red", "红色重点"], ["clear", "清除标注"]]
         .map(([level, label]) => btn(label, () => mark(level)));
+    const visualMode = btn("图文阅读", () => guarded(async () => { await saveNotes(); await stopVoice(); setMode(true); }));
+    const textMode = btn("批注与朗读", () => setMode(false));
+    const tools = el("div", {className: "toolbar"}, ...markButtons, speak, pause, stop, el("label", {}, "语速 ", rate), voiceStatus);
+    const notesPanel = el("div", {className: "panel reader-notes"}, el("label", {textContent: "我的心得"}), notes, save);
+    const outlineTitle = el("strong", {textContent: "主题目录"});
     const reading = el("div", {className: "reader-reading"},
         el("div", {className: "panel reader-head"},
             meta, location,
-            el("div", {className: "toolbar"}, open, copy, el("label", {}, "阅读状态 ", readState), ...markButtons),
-            el("div", {className: "toolbar"}, speak, pause, stop, el("label", {}, "语速 ", rate), voiceStatus)),
-        article,
-        el("div", {className: "panel reader-notes"}, el("label", {textContent: "我的心得"}), notes, save));
+            el("div", {className: "toolbar reader-modes"}, visualMode, textMode, open, copy, el("label", {}, "阅读状态 ", readState)), tools),
+        preview, article, notesPanel);
     const periods = el("div", {className: "reader-layout"},
         el("aside", {className: "panel reader-side"},
             el("div", {className: "toolbar"}, el("strong", {textContent: "最近摘要"}), refresh),
-            filterGroup, historyStatus, reportList, el("strong", {textContent: "主题目录"}), outline),
+            filterGroup, historyStatus, reportList, outlineTitle, outline),
         reading);
     const topicPage = el("div", {className: "reader-topics", hidden: true});
     const topics = topicReader(topicPage, app);
@@ -104,12 +110,25 @@ export function mount(container, app) {
         });
     }
 
+    function setMode(value) {
+        visual = value;
+        app.state.readerMode = value ? "visual" : "text";
+        visualMode.setAttribute("aria-pressed", String(value));
+        textMode.setAttribute("aria-pressed", String(!value));
+        preview.hidden = !value || !report;
+        location.hidden = value;
+        for (const node of [article, tools, notesPanel, outlineTitle, outline]) node.hidden = value;
+        if (value && report) showEdition(preview, "period", report.id, report.review.content_hash);
+        if (!value && report) renderArticle();
+    }
+
     function updateButtons() {
         refresh.disabled = busy;
         for (const input of filters) input.disabled = busy;
         notes.disabled = save.disabled = readState.disabled = copy.disabled = !report || busy;
         for (const button of markButtons) button.disabled = !report || busy;
         open.disabled = !report?.report_path || busy;
+        visualMode.disabled = textMode.disabled = !report || busy;
         speak.disabled = !report?.segments.length || busy;
         rate.disabled = !report || busy;
         stop.disabled = busy || !["starting", "playing", "paused"].includes(voiceState);
@@ -184,11 +203,12 @@ export function mount(container, app) {
         if (closed) return;
         report = result;
         meta.textContent = `${result.kind_label} · ${result.window} · ${result.chars} 字`;
-        location.textContent = result.report_path || "HTML 文件不可用，正在显示数据库原文";
+        location.textContent = result.report_path || "阅读版来自已保存的正文";
+        open.title = result.report_path || "";
         notes.value = result.review.notes;
         readState.value = result.review.read_state;
         rate.value = String(result.rate);
-        renderArticle();
+        setMode(visual);
         article.scrollTop = 0;
         renderList();
     }
@@ -216,6 +236,7 @@ export function mount(container, app) {
             else {
                 await stopVoice();
                 report = null;
+                setMode(visual);
                 article.replaceChildren();
                 outline.replaceChildren();
                 notes.value = location.textContent = "";
@@ -343,6 +364,7 @@ export function mount(container, app) {
             throw error;
         }
     }).catch(error => app.notify(error.message)));
+    setMode(visual);
     updateButtons();
     guarded(async () => {
         appliedKinds = await app.call("reader.filters");

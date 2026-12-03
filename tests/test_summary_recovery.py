@@ -7,6 +7,8 @@ import copy
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
+import sqlite3
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from aiohttp import web, ClientPayloadError
@@ -18,7 +20,7 @@ from msgx.pipeline import Pipeline
 from msgx.store import Store
 from msgx.config import DEFAULTS
 from msgx import api_settings
-from msgx.onebot import _summary_dates, _summary_days, _summary_now, _summary_retry
+from msgx.onebot import _summary_dates, _summary_days, _summary_now, _summary_retry, _summary_regenerate
 
 
 class SummaryReadEndpointTests(unittest.IsolatedAsyncioTestCase):
@@ -71,6 +73,55 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.store.summary_job(*self.key)["state"], "blocked")
         self.assertFalse(self.pipe._summary_wake.is_set())
 
+    def test_old_database_rechecks_a_legacy_404_and_rejects_a_second_connection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.db"
+            old = sqlite3.connect(path)
+            old.execute("CREATE TABLE summary_requests(kind TEXT,start_date TEXT,end_date TEXT,response_id TEXT,"
+                        "request_id TEXT,started_at REAL,metadata TEXT,result TEXT,accounted INTEGER,"
+                        "PRIMARY KEY(kind,start_date,end_date))")
+            old.execute("CREATE TABLE summary_request_replacements(kind TEXT,start_date TEXT,end_date TEXT,"
+                        "response_id TEXT,request_id TEXT,started_at REAL,confirmed_at REAL,profile_id TEXT,"
+                        "model TEXT,signature TEXT,metadata TEXT,PRIMARY KEY(kind,start_date,end_date,response_id,confirmed_at))")
+            info = {"signature":"old", "api":{"model":"example"}, "active_api_profile":"test",
+                    "report_info":{"prepared":{"blocks":[["原材料",[3]]]}}}
+            old.execute("INSERT INTO summary_requests VALUES(?,?,?,?,?,?,?,?,?)",
+                        (*self.key,"resp_legacy","req_legacy",90,json.dumps(info),"",0))
+            old.commit()
+            old.close()
+            first = Store(path)
+            second = Store(path)
+            try:
+                first.save_summary_job(*self.key, "blocked", now=100, attempts=0, error="HTTP 404：API 请求未成功")
+                self.assertEqual(first.summary_jobs_in_state("blocked")[0]["recovery_action"], "retrieve")
+                for db in (first, second):
+                    with self.assertRaises(ValueError):
+                        db.retry_summary_job(*self.key, 100, 101, mode="regenerate")
+                    self.assertEqual(db.summary_job(*self.key)["state"], "blocked")
+                first.mark_response_missing(self.key, "resp_legacy")
+                first.retry_summary_job(*self.key, 100, 101)  # 旧界面的通用确认仍然保留原响应。
+                self.assertEqual(second.summary_request(self.key)["response_id"], "resp_legacy")
+                first.save_summary_job(*self.key, "blocked", now=105, error="找不到原响应")
+                first.mark_response_missing(self.key, "resp_legacy")
+                first.conn.execute("CREATE TEMP TRIGGER fail_replace BEFORE DELETE ON summary_requests "
+                                   "BEGIN SELECT RAISE(ABORT,'模拟入队中断'); END")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    first.retry_summary_job(*self.key, 105, 106, mode="regenerate")
+                self.assertEqual(second.summary_job(*self.key)["state"], "blocked")
+                self.assertEqual(second.summary_request(self.key)["response_id"], "resp_legacy")
+                self.assertIsNone(second.replacement_snapshot(self.key))
+                first.conn.execute("DROP TRIGGER fail_replace")
+                self.assertTrue(first.retry_summary_job(*self.key, 105, 107, mode="regenerate"))
+                self.assertFalse(second.retry_summary_job(*self.key, 105, 108, mode="regenerate"))
+                self.assertEqual(second.replacement_snapshot(self.key), info)
+                self.assertIsNone(second.summary_request(self.key))
+                self.assertEqual(second.conn.execute("SELECT count(*) FROM summary_request_replacements").fetchone()[0], 1)
+                self.assertEqual(tuple(second.conn.execute("SELECT prior_status,error_code FROM summary_request_replacements").fetchone()),
+                                 ("not_found",""))
+            finally:
+                second.close()
+                first.close()
+
     def test_confirmed_retry_wakes_scheduler_and_duplicate_is_rejected(self):
         result = self.pipe.retry_summary_job(*self.key, confirmed=True, revision=100)
         self.assertEqual(result["state"], "pending")
@@ -87,6 +138,50 @@ class RecoveryTests(unittest.TestCase):
         self.store.add_summary("digest", start, end, 1, "已经完成", "daily")
         self.assertEqual(self.pipe.retry_summary_job(*self.key, confirmed=True, revision=100)["state"], "done")
         self.assertEqual(self.store.summary_job(*self.key)["attempts"], 3)
+
+    def test_legacy_failed_result_uses_provider_status_and_keeps_original_input(self):
+        meta = {"signature":"signature", "api":{"model":"fixture"}, "active_api_profile":"test",
+                "report_info":{"prepared":{"blocks":[["旧稿的原材料",[1]]]}}}
+        self.store.start_summary_request(self.key, meta, 80)
+        self.store.update_summary_request(self.key, response_id="resp_failed",
+            result={"response_status":"failed","choices":[{"finish_reason":"incomplete","message":{"content":""}}]})
+        # 未记账的终态优先本地恢复。兼容旧响应里误报 incomplete 的 finish_reason。
+        with self.assertRaises(ValueError):
+            self.store.retry_summary_job(*self.key,100,101,mode="regenerate")
+        self.assertEqual(self.store.summary_request(self.key)["result"]["response_status"],"failed")
+        self.store.conn.execute("UPDATE summary_requests SET accounted=1")
+        self.store.conn.commit()
+        self.store.save_summary_job(*self.key, "blocked", now=110, error="模型输出未完成，请检查输出额度")
+        self.pipe.summary_schedule = dict(kind=self.key[0],start_date=self.key[1],end_date=self.key[2],state="blocked")
+        view = self.pipe.summary_schedule_status()
+        self.assertEqual(view["failures"][0]["recovery_action"], "terminal")
+        self.assertIn("服务端生成失败",view["message"])
+        self.assertNotIn("输出额度",view["failures"][0]["error"])
+        with self.assertRaises(ValueError):
+            self.pipe.retry_summary_job(*self.key,confirmed=True,revision=110)
+        self.pipe.retry_summary_job(*self.key,confirmed=True,revision=110,mode="regenerate")
+        self.assertEqual(self.store.replacement_snapshot(self.key),meta)
+        self.assertEqual(tuple(self.store.conn.execute("SELECT prior_status,error_code FROM summary_request_replacements").fetchone()),
+                         ("failed",""))
+
+    def test_interrupted_replacement_with_unknown_submission_needs_confirmation_again(self):
+        meta = {"signature":"sig", "active_api_profile":"test", "api":{"model":"fixture"},
+                "report_info":{"prepared":{"blocks":[["保存的材料",[]]]}}}
+        self.store.start_summary_request(self.key, meta, 80)
+        self.store.update_summary_request(self.key, response_id="resp_old")
+        self.store.mark_response_missing(self.key, "resp_old")
+        self.pipe.retry_summary_job(*self.key, confirmed=True, revision=100, mode="regenerate")
+        self.assertTrue(self.store.claim_summary_job(*self.key, 110))
+        self.store.start_summary_request(self.key, meta, 111)  # 新 POST 的登记已落盘，但还没有返回 ID。
+        self.pipe._summary_recovered = False
+        self.pipe._recover_summary_jobs(115)
+        job = self.store.summary_job(*self.key)
+        self.assertEqual(job["state"], "blocked")
+        self.assertIn("费用不明", job["error"])
+        self.assertEqual(self.store.replacement_snapshot(self.key), meta)
+        with self.assertRaises(ValueError):
+            self.pipe.retry_summary_job(*self.key, confirmed=True, revision=115, mode="regenerate")
+        self.assertEqual(self.store.summary_job(*self.key)["state"], "blocked")
 
 
 def response(events):
@@ -162,10 +257,18 @@ class RetryEndpointTests(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app["cfg"], app["pipe"] = {"onebot": {"access_token": "local-token"}}, pipe
         app.router.add_post("/summary/retry", _summary_retry)
+        app.router.add_post("/summary/regenerate", _summary_regenerate)
         async with TestClient(TestServer(app)) as client:
             body = dict(kind=key[0], start_date=key[1], end_date=key[2], updated_at=100, confirmed=True)
             self.assertEqual((await client.post("/summary/retry", json=body)).status, 403)
             headers = {"Authorization": "Bearer local-token"}
+            # 新端点需要本机授权和明确确认；普通失败或历史界面文案不足以开启替换。
+            self.assertEqual((await client.post("/summary/regenerate", json=body)).status, 403)
+            self.assertEqual((await client.post("/summary/regenerate", json=body, headers={**headers, "Origin": "https://invalid.test"})).status, 403)
+            self.assertEqual((await client.post("/summary/regenerate", json={**body, "confirmed": 1}, headers=headers)).status, 409)
+            self.assertEqual((await client.post("/summary/regenerate", json=body, headers=headers)).status, 409)
+            self.assertEqual((await client.post("/summary/retry", json={**body, "retrieve_only":True}, headers=headers)).status, 409)
+            self.assertEqual(store.summary_job(*key)["state"], "blocked")
             self.assertEqual((await client.post("/summary/retry", json=body, headers={**headers, "Origin": "https://invalid.test"})).status, 403)
             self.assertEqual((await client.post("/summary/retry", json={**body, "confirmed": False}, headers=headers)).status, 409)
             self.assertEqual((await client.post("/summary/retry", json=body, headers=headers)).status, 200)

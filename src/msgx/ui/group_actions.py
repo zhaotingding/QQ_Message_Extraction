@@ -15,7 +15,7 @@ from ..local_client import request_json
 
 STATE_NAMES = {"pending": "待发送", "sending": "已提交，等待结果", "sent": "发送成功",
                "unknown": "结果未知，勿重复发送", "failed": "明确失败", "not_sent": "未发送",
-               "left": "已退群，清理未完成", "cleaned": "已退群并清理"}
+               "left": "QQ 已确认退出，待同步本地标记", "departed": "已退出，历史保留", "cleaned": "旧版已退群并清理"}
 
 
 class GroupActionsPanel:
@@ -127,6 +127,8 @@ class GroupActionsPanel:
             self.status.set(data["note"])
             self._poll()
         elif data:
+            if action == "confirm" and data.get("kind") == "broadcast":
+                self._remember_broadcast_groups([str(g["group_id"]) for g in data["groups"]])
             self.job_id, self.job_proc = data["id"], proc
             self.results.delete(*self.results.get_children())
             for group in data["groups"]:
@@ -134,7 +136,7 @@ class GroupActionsPanel:
                     group.get("error") or group.get("note") or group.get("message_id", "")))
             running = data["state"] == "running"
             if running:
-                sent = sum(g["state"] in ("sent", "cleaned") for g in data["groups"])
+                sent = sum(g["state"] in ("sent", "departed", "cleaned") for g in data["groups"])
                 failed = sum(g["state"] == "failed" for g in data["groups"])
                 self.status.set(f"QQ {data['account']} · 已成功 {sent}/{len(data['groups'])} 群"
                                 + (f" · 失败 {failed} 个" if failed else "") + " · 执行中，可停止后续发送")
@@ -196,9 +198,13 @@ class GroupActionsPanel:
     def _selected_groups(self) -> list[str]:
         return [gid for gid in self._group_order if self._group_vars[gid].get()]
 
-    def _check_all(self, value: bool) -> None:
+    def _clear_selection(self) -> None:
         for var in self._group_vars.values():
-            var.set(value)
+            var.set(False)
+        self._selection_changed()
+
+    def _selection_changed(self) -> None:
+        self._ack.set(False)
         self._refresh_selection()
 
     def _refresh_selection(self) -> None:
@@ -222,8 +228,7 @@ class GroupActionsPanel:
         bar = ttk.Frame(box)
         bar.pack(fill="x")
         ttk.Label(bar, text=f"勾选接收群（候选 {len(preview['groups'])} 个；默认一个都不选）").pack(side="left")
-        ttk.Button(bar, text="全不选", command=lambda: self._check_all(False)).pack(side="right")
-        ttk.Button(bar, text="全选", command=lambda: self._check_all(True)).pack(side="right", padx=4)
+        ttk.Button(bar, text="全不选", command=self._clear_selection).pack(side="right")
 
         holder = ttk.Frame(box)
         holder.pack(fill="both", expand=True, pady=(4, 2))
@@ -246,7 +251,7 @@ class GroupActionsPanel:
             gid, name = str(group["group_id"]), str(group["group_name"])
             var = tk.BooleanVar(value=gid in saved)
             check = ttk.Checkbutton(inner, text=f"{name}（{gid}）", variable=var,
-                                    command=self._refresh_selection)
+                                    command=self._selection_changed)
             check.pack(anchor="w", padx=4)
             check.bind("<MouseWheel>", wheel)
             self._group_vars[gid] = var
@@ -254,9 +259,14 @@ class GroupActionsPanel:
         ttk.Label(box, textvariable=self.v_selection, style="Hint.TLabel").pack(anchor="w")
 
     def show_confirmation(self, preview):
-        window = self.window = tk.Toplevel(self.page.root)
         broadcast = preview["kind"] == "broadcast"
-        window.title("二次确认：群发消息" if broadcast else "二次确认：退出群并清理消息")
+        if not broadcast and preview.get("history_policy") != "retain":
+            self._enabled(True)
+            self.status.set("当前接收服务没有承诺保留历史，请重新打开新版并启动服务后再退出。")
+            self.page.status.set(self.status.get())
+            return
+        window = self.window = tk.Toplevel(self.page.root)
+        window.title("二次确认：群发消息" if broadcast else "二次确认：退出群")
         window.geometry("780x700" if broadcast else "720x560")
         window.minsize(580, 470)
         window.transient(self.page.root)
@@ -290,10 +300,8 @@ class GroupActionsPanel:
                      *[f"{index}. {group['group_name']}（{group['group_id']}）"
                        for index, group in enumerate(preview["groups"], 1)],
                      "",
-                     f"退出后清理本地该群全部账号的消息（当前 {preview['message_count']} 条）及 OCR/图片语义记录。",
-                     "",
-                     "已生成摘要、批注和费用记录保留；原图缓存文件保留，避免误删跨群复用或报告引用。",
-                     "不会解散群。退出和消息清理不可在程序中撤销。"]
+                     f"确认后将通过 QQ 协议退出该群，并为当前账号标记「已退出」。本机已有 {preview['message_count']} 条群消息。",
+                     "历史消息、图片与 OCR、报告及批注继续保留。"]
             body.insert("1.0", "\n".join(lines))
         body.configure(state="disabled")
         ttk.Label(window, text="预览 5 分钟内有效；账号、名单或设置变化后必须重新预览。",
@@ -316,12 +324,11 @@ class GroupActionsPanel:
             self.window = None
             self.page.rt_bottom.select(self.tab)
             if broadcast:
-                self._remember_broadcast_groups(chosen)
                 self.request("confirm", {"token": preview["token"], "confirmed": True, "groups": chosen})
             else:
                 self.request("confirm", {"token": preview["token"], "confirmed": True})
         submit = self._confirm_button = ttk.Button(
-            bar, text=f"确认发送至 {len(preview['groups'])} 个群" if broadcast else "确认退出并清理消息",
+            bar, text=f"确认发送至 {len(preview['groups'])} 个群" if broadcast else "确认退出该群",
             command=confirm, state="disabled")
         submit.pack(side="right")
         ttk.Button(bar, text="取消", command=close).pack(side="right", padx=8)

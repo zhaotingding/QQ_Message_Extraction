@@ -1,4 +1,5 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, protocol, session } = require('electron')
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, net, protocol, session, shell } = require('electron')
+const { openReportLink } = require('./report-links.cjs')
 const { spawn } = require('node:child_process')
 const { createInterface } = require('node:readline')
 const { pathToFileURL } = require('node:url')
@@ -41,6 +42,16 @@ let child
 let serial = 0
 let stderr = ''
 let closing = false
+let closeAttempt = 0
+let closeTimer
+function armCloseTimeout() {
+  clearTimeout(closeTimer)
+  closeTimer = setTimeout(() => {
+    closing = false
+    updates.cancelRestart('界面未响应关闭请求。当前任务和窗口已保留。')
+    dialog.showMessageBox(window, { type: 'warning', message: '关闭请求超时。当前任务和窗口已保留，可稍后再试。' })
+  }, 10000)
+}
 let shutdown = false
 let updates
 const pending = new Map()
@@ -98,7 +109,11 @@ function startBackend() {
   child.on('error', fail)
   child.on('close', code => fail(new Error(stderr.trim() || '桌面服务退出（' + code + '）。')))
   createInterface({ input: child.stdout }).on('line', line => {
-    const response = JSON.parse(line)
+    let response
+    try { response = JSON.parse(line) } catch {
+      fail(new Error('桌面服务返回了无法读取的响应，请重试当前操作。'))
+      return
+    }
     const request = pending.get(response.id)
     if (!request) return
     pending.delete(response.id)
@@ -142,6 +157,7 @@ async function desktopCall(event, action, payload) {
     return
   }
   if (action === 'desktop.windowTheme') {
+    nativeTheme.themeSource = payload.theme === 'light' ? 'light' : 'dark'
     window.setTitleBarOverlay(titleBar(payload.theme))
     return
   }
@@ -170,6 +186,14 @@ async function desktopCall(event, action, payload) {
     const selected = result.canceled ? null : result.filePath || result.filePaths[0]
     picked.set(action + ':' + payload.kind, selected)
     return selected
+  }
+  if (['desktop.closePrompt', 'desktop.finishClose', 'desktop.cancelClose'].includes(action)) {
+    if (!closing || payload.attempt !== closeAttempt) return false
+    clearTimeout(closeTimer)
+    if (action === 'desktop.closePrompt') {
+      if (!payload.waiting) armCloseTimeout()
+      return true
+    }
   }
   if (action === 'desktop.finishClose') {
     if (!closing || shutdown) return
@@ -215,7 +239,7 @@ async function desktopCall(event, action, payload) {
   }
   if (action === 'desktop.cancelClose') {
     closing = false
-    updates.cancelRestart()
+    updates.cancelRestart(payload.error ? String(payload.error) : undefined)
     return
   }
   if (!/^(messages|status|settings|reader|usage)\.[a-zA-Z][\w.-]*$/.test(action)
@@ -246,9 +270,25 @@ if (!app.requestSingleInstanceLock()) {
     window.focus()
   })
   app.whenReady().then(async () => {
-    // 自定义协议只提供界面目录中的静态资源，不允许目录跳转或访问用户文件。
-    protocol.handle('msgx', request => {
+    // 报告子帧用独立来源，仅按数据库标识取稿；归档 HTML 不获得应用脚本、IPC 或文件权限。
+    protocol.handle('msgx', async request => {
       const url = new URL(request.url)
+      if (url.hostname === 'report' && request.method === 'GET') {
+        const match = /^\/(period|topic)\/id-([^/]+)$/.exec(url.pathname)
+        if (!match) return new Response('', { status: 404 })
+        try {
+          const key = decodeURIComponent(match[2])
+          const period = match[1] === 'period'
+          if (period && !/^[1-9]\d*$/.test(key)) return new Response('', { status: 404 })
+          const html = await backend(period ? 'reader.periodHtml' : 'reader.topicHtml', period ? { id: key } : { key })
+          return new Response(html, { headers: {
+            'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors msgx://app"
+          } })
+        } catch {
+          return new Response('报告读取失败，请刷新或切换到文字批注。', { status: 404, headers: {'Content-Type':'text/plain; charset=utf-8'} })
+        }
+      }
       const file = url.pathname.slice(1)
       if (url.hostname !== 'app' || !/^[a-z][\w-]*\.(html|js|css)$/.test(file)) {
         return new Response('', { status: 404 })
@@ -261,6 +301,7 @@ if (!app.requestSingleInstanceLock()) {
     startBackend()
     const state = await backend('desktop.bootstrap')
     profile?.saveSelection()
+    nativeTheme.themeSource = state.theme === 'light' ? 'light' : 'dark'
     window = new BrowserWindow({
       title: app.getName(), width: 1350, height: 860, minWidth: 820, minHeight: 590,
       icon: state.iconPath || path.join(programRoot, 'assets', 'app-icon.ico'),
@@ -271,6 +312,13 @@ if (!app.requestSingleInstanceLock()) {
     })
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     window.webContents.on('will-navigate', event => event.preventDefault())
+    window.webContents.on('will-frame-navigate', event => {
+      if (event.isMainFrame || event.url.startsWith('msgx://report/')) return
+      event.preventDefault()
+      void openReportLink(event, entry, url => shell.openExternal(url)).catch(error => {
+        if (!window.isDestroyed()) dialog.showErrorBox('无法打开报告链接', error.message)
+      })
+    })
     const updater = installed && !msgxLocalPreview && process.platform === 'win32'
       ? require('electron-updater').autoUpdater : null
     if (updater) {
@@ -305,7 +353,8 @@ if (!app.requestSingleInstanceLock()) {
       event.preventDefault()
       if (closing) return
       closing = true
-      window.webContents.send('msgx:close', { forUpdate: updates.status().phase === 'restarting' })
+      armCloseTimeout()
+      window.webContents.send('msgx:close', { attempt: ++closeAttempt, forUpdate: updates.status().phase === 'restarting' })
     })
     window.once('ready-to-show', () => window.show())
     await window.loadURL(entry)

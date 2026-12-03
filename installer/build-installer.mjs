@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util'
 import { createRequire } from 'node:module'
 import { execFileSync } from 'node:child_process'
 import signing from './signed-feed.cjs'
-import { withPortableProtocol, componentName, componentHash, sha256 } from './portable-protocol.mjs'
+import { withPortableProtocol, componentName, componentHash, componentUrl, componentBackupTag, sha256 } from './portable-protocol.mjs'
 
 const installer = import.meta.dirname
 const root = path.dirname(installer)
@@ -33,6 +33,7 @@ const version = fs.readFileSync(path.join(root, 'src', 'msgx', '__init__.py'), '
 if (!version) throw new Error('读取消息萃取的源码版本失败。')
 
 let publish = { provider: 'github', owner: 'zhaotingding', repo: 'QQ_Message_Extraction' }
+const releaseRoot = `https://github.com/${publish.owner}/${publish.repo}/releases/download/`
 if (test) {
   const feed = new URL(options['test-feed'])
   if (feed.protocol !== 'http:' || feed.hostname !== '127.0.0.1' || !feed.port ||
@@ -53,7 +54,9 @@ if (!preview) {
   signing.readPublicKey(fs.readFileSync(publicFile, 'utf8'))
 }
 const backend = path.join(installer, 'dist', 'backend', 'msgx-backend')
-if (!fs.existsSync(path.join(backend, 'msgx-backend.exe'))) {
+const backendVersion = path.join(path.dirname(backend), 'version.txt')
+if (!fs.existsSync(path.join(backend, 'msgx-backend.exe')) || !fs.existsSync(backendVersion)
+    || fs.readFileSync(backendVersion, 'utf8').trim() !== version) {
   throw new Error('请先在仓库根目录用项目 Conda 环境运行 python -s installer/build_backend.py。')
 }
 const output = path.join(installer, 'dist', test ? 'test' : 'release', preview ? appVersion + '-project-local' : appVersion)
@@ -70,7 +73,7 @@ const config = {
   electronVersion: manifest.devDependencies.electron,
   ...(options['electron-zip'] ? { electronDist: path.resolve(options['electron-zip']) } : {}),
   directories: { output, buildResources: path.dirname(icon) },
-  files: ['main.cjs', 'preload.cjs', 'renderer/**',
+  files: ['main.cjs', 'preload.cjs', 'report-links.cjs', 'renderer/**',
     { from: installer, to: 'installer', filter: ['update.cjs', 'signed-feed.cjs', 'installed-profile.cjs'] }],
   extraResources: [
     ...(!preview ? [{ from: path.resolve(publicFile), to: 'update-public.pem' }] : []),
@@ -81,6 +84,13 @@ const config = {
     { from: path.join(root, 'tools', 'napcat-lifetime.cjs'), to: 'tools/napcat-lifetime.cjs' },
   ],
   publish: preview ? null : publish,
+  afterPack: ({ appOutDir, packager }) => {
+    const name = packager.config.executableName
+    const source = path.join(appOutDir, 'electron_wer.dll')
+    const target = path.join(appOutDir, name + '_wer.dll')
+    if (fs.existsSync(source)) fs.renameSync(source, target)
+    if (!fs.existsSync(target)) throw new Error('缺少与桌面程序同名的 WER 组件。')
+  },
   npmRebuild: false,
   win: { icon },
   nsis: {
@@ -93,8 +103,10 @@ const config = {
   },
 }
 
-const releaseBase = test ? publish.url.replace(/\/?$/, '/') :
-  `https://github.com/${publish.owner}/${publish.repo}/releases/download/v${appVersion}/`
+const releaseBase = test ? publish.url.replace(/\/?$/, '/') : `${releaseRoot}v${appVersion}/`
+// 回环验收用同一台本机服务器模拟两个来源。正式安装器优先取固定版本的上游归档。
+const primaryComponentUrl = test ? `${releaseBase}upstream/${componentName}` : componentUrl
+const backupComponentUrl = test ? `${releaseBase}${componentName}` : `${releaseRoot}${componentBackupTag}/${componentName}`
 const nsis = require('app-builder-lib/out/toolsets/windows')
 const plugins = path.join(await nsis.getNsisPluginsPath(), 'x86-unicode')
 await withPortableProtocol(installer, backend, output, async support => {
@@ -102,7 +114,8 @@ await withPortableProtocol(installer, backend, output, async support => {
   fs.writeFileSync(include, [
     `!addplugindir /x86-unicode "${plugins}"`,
     `!define PROTOCOL_NAME "${componentName}"`, `!define PROTOCOL_HASH "${componentHash}"`,
-    `!define PROTOCOL_URL "${releaseBase}${componentName}"`, `!define PROTOCOL_SUPPORT "${support}"`,
+    `!define PROTOCOL_URL "${primaryComponentUrl}"`, `!define PROTOCOL_BACKUP_URL "${backupComponentUrl}"`,
+    `!define PROTOCOL_SUPPORT "${support}"`,
     `!include "${config.nsis.include}"`,
   ].join('\n'))
   await build({ projectDir: desktop, targets: Platform.WINDOWS.createTarget(['nsis'], Arch.x64),

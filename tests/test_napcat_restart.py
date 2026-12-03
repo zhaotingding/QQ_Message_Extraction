@@ -4,10 +4,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import shutil
+import tempfile
 import time
 import unittest
-import uuid
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -16,11 +15,9 @@ from msgx import napcat
 
 class ManualRestartTests(unittest.TestCase):
     def setUp(self):
-        workspace = Path(__file__).resolve().parents[1]
-        self.root = workspace / 'data/test-temp/napcat-restart' / uuid.uuid4().hex
-        self.root.mkdir(parents=True)
-        self.assertTrue(self.root.resolve().is_relative_to(workspace))
-        self.addCleanup(shutil.rmtree, self.root)
+        temp = tempfile.TemporaryDirectory(prefix="msgx-restart-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
         (self.root / 'tools').mkdir()
         (self.root / 'tools/restart_napcat_target.ps1').write_text('mock', encoding='utf-8')
         self.cfg = {'napcat': {'dir': str(self.root), 'account': '123'}}

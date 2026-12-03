@@ -8,10 +8,10 @@ from dataclasses import asdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from msgx import prefs, summary_review, tts
+from msgx import newspaper, prefs, summary_review, tts
 from msgx.config import abs_path
 from msgx.summarize import BEIJING, summary_chars
-from msgx.ui.common import open_path
+from msgx.runtime_paths import open_path
 
 
 KINDS = {"daily": "日报", "weekly": "周报", "monthly": "月报"}
@@ -69,7 +69,7 @@ def _metadata(item: dict) -> dict:
 def _report(ctx, report_id: int) -> dict:
     with ctx.read_store() as store:
         row = store.conn.execute(
-            "SELECT id,window_start,window_end,kind,content,report_path FROM summaries WHERE id=?",
+            "SELECT id,window_start,window_end,kind,content,report_path,msg_count FROM summaries WHERE id=?",
             (report_id,),
         ).fetchone()
         if row is None or row["kind"] not in KINDS:
@@ -82,8 +82,11 @@ def _report(ctx, report_id: int) -> dict:
 def _report_file(ctx, item: dict) -> Path | None:
     if not item["report_path"]:
         return None
+    candidate = Path(item["report_path"])
+    if candidate.drive.startswith("\\\\"):
+        return None
     root = abs_path(ctx.cfg, "report_dir").resolve()
-    path = Path(item["report_path"]).resolve()
+    path = candidate.resolve()
     if path.suffix.lower() == ".html" and path.is_relative_to(root) and path.is_file():
         return path
     return None
@@ -215,6 +218,60 @@ def _usage_details(ctx, totals_only=False) -> dict:
 
 
 def handle(ctx, action: str, payload: dict):
+    if action == "reader.saveTopicKeywords":
+        from contextlib import closing
+        from msgx.store import Store
+        from msgx.topic_reports import canonical, search_terms
+        name = canonical(payload["name"])
+        terms = search_terms(name, payload["keywords"])
+        db = abs_path(ctx.cfg, "db_path")
+        revision = int(payload["revision"])
+        if db.is_file():
+            import sqlite3
+            from msgx.topic_store import TOPIC_SCHEMA, TopicStore
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=rw", uri=True, timeout=3)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.executescript(TOPIC_SCHEMA)
+                TopicStore(conn).save_topic_keywords(name.casefold(), name, terms, revision)
+        else:
+            with closing(Store(db)) as store:
+                store.save_topic_keywords(name.casefold(), name, terms, revision)
+        return {"name": name, "keywords": terms}
+    if action == "reader.periodHtml":
+        from msgx.summarize import md_to_html
+        item = _report(ctx, int(payload["id"]))
+        path = _report_file(ctx, item)
+        if path:
+            try:
+                return newspaper.reading_layout(path.read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError):
+                pass
+        # 历史 HTML 缺失时从保存的完整正文恢复阅读版；不写库、不调用模型。
+        info = _metadata(item)
+        daily = item["kind"] == "daily"
+        date_label = datetime.fromtimestamp(item["window_start"], BEIJING).strftime("%Y.%m.%d") if daily else info["date_label"]
+        start, end = item["window_start"], item["window_end"]
+        media_root = abs_path(ctx.cfg, "media_dir")
+        with ctx.read_store() as store:
+            def local_image(ident):
+                return newspaper.image_data(store.report_image_path(ident, start, end), media_root)
+
+            issue = newspaper.prepare(item["content"], info["title"], md_to_html, set(), local_image,
+                                      period=item["kind"], photos=store.report_image_candidates(start, end))
+        return newspaper.page(issue, info["kind_label"], date_label,
+                              f"{info['window']} · {item['msg_count']} 条消息 · {info['chars']} 字")
+    if action in ("reader.topicHtml", "reader.openTopicHtml"):
+        from msgx.topic_layout import export_topic, topic_html
+        with ctx.read_store() as store:
+            row = store.topic_work(str(payload["key"]))
+            if not row or not row["revision"]:
+                raise ValueError("主题报还没有已完成的版本")
+            media_root = abs_path(ctx.cfg, "media_dir")
+            if action == "reader.topicHtml":
+                return topic_html(store, row, media_root)
+            path = export_topic(store, row, abs_path(ctx.cfg, "report_dir"), media_root)
+        open_path(path)
+        return True
     if action == "reader.topicUpdate":
         if not ctx.service_running:
             raise ValueError("请在主页启动接收服务，再生成主题报")
@@ -224,7 +281,7 @@ def handle(ctx, action: str, payload: dict):
         try:
             with ctx.read_store() as store:
                 store.conn.execute("BEGIN")
-                return {"reports": store.topic_reports(),
+                return {"reports": store.topic_reports(with_sections=False),
                         "candidates": candidates(store) if payload.get("candidates") else []}
         except FileNotFoundError:
             return {"reports": [], "candidates": []}
@@ -278,7 +335,7 @@ def handle(ctx, action: str, payload: dict):
     path = _report_file(ctx, item)
     if path is None:
         raise ValueError("摘要 HTML 文件不在配置的报告目录或已丢失")
-    open_path(path)
+    open_path(newspaper.browser_reading_path(path, ctx.prefs_file.parent / "report-previews" / str(report_id)))
     return True
 
 

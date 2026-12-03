@@ -77,7 +77,7 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.tmp.name)
         self.cfg = copy.deepcopy(DEFAULTS)
         self.cfg["napcat"]["dir"] = str(self.root)
-        self.cfg["app"].update(db_path=str(self.root / "test.db"),
+        self.cfg["app"].update(db_path=str(self.root / "test.db"), media_dir=str(self.root / "media"),
                                report_dir=str(self.root / "reports"))
         (self.root / "logs").mkdir()
         self.log = self.root / "logs" / "2026-09-22.log"
@@ -95,6 +95,7 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_kick_is_login_failure_even_after_service_restart(self):
         self.kick()
+        await self.pipe._refresh_protocol_failure()
         status = self.pipe.protocol_status()
         self.assertEqual(status["state"], "login_required")
         self.assertIn("重新扫码", status["message"])

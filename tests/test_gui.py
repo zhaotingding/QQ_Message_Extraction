@@ -149,6 +149,21 @@ with patch("msgx.gui.messagebox.askyesno", return_value=True), \
         "kind": "daily", "start_date": "2026-10-03", "end_date": "2026-10-04", "updated_at": 100, "confirmed": True})
 app._dispatch_event("summary_retry_done", (app.proc, {"ok": True, "state": "pending"}))
 check("队列确认不冒充生成成功", "队列" in app.status.get() and not app._summary_retry_busy)
+_missing_job = {**app._summary_retry_jobs[0], "recovery_action": "missing"}
+app._apply_summary_retry_jobs([_missing_job])
+check("已确认响应丢失分别提供查询与重新生成", app.btn_summary_retry.cget("text") == "查询原结果"
+      and bool(app.btn_summary_regenerate.winfo_manager()))
+with patch("msgx.gui.messagebox.askyesno", return_value=False), patch("threading.Thread") as _thread:
+    app.retry_summary(regenerate=True)
+    check("取消重新生成保留原任务", not _thread.called and not app._summary_retry_busy)
+with patch("msgx.gui.messagebox.askyesno", return_value=True), \
+        patch("msgx.local_client.urllib.request.build_opener", return_value=_retry_opener), \
+        patch("threading.Thread", side_effect=lambda target, daemon: SimpleNamespace(start=target)):
+    app.retry_summary(regenerate=True)
+    _missing_request = _retry_opener.open.call_args.args[0]
+    check("重新生成使用独立端点并绑定同一失败版本", _missing_request.full_url.endswith("/summary/regenerate")
+          and json.loads(_missing_request.data)["updated_at"] == _missing_job["updated_at"])
+app._dispatch_event("summary_retry_done", (app.proc, {"ok": True, "state": "pending"}))
 app._apply_summary_retry_jobs([])
 check("无失败任务隐藏补生成行", not app.summary_retry_row.winfo_manager())
 app.service.proc = _retry_proc
@@ -204,6 +219,11 @@ with patch.object(app, "refresh_report_history") as _refresh_reports:
           and "月报 10-01 00:00" in app.v_summary_next.get())
     check("新自动报告只刷新列表不切换阅读页", _refresh_reports.call_count == 1
           and app.nb.select() == _before_schedule_tab)
+    app._apply_summary_schedule({"summary_schedule":{"state":"running","kind":"weekly","awaiting_response":True,
+                                "message":"后台请求已受理，正在查询原响应"},
+                                "summary_progress":{"state":"running","message":"正在一次提交全部消息"}})
+    check("已受理的摘要只显示取回进度", "查询原响应" in app.v_summary_schedule.get()
+          and "提交全部消息" not in app.v_summary_schedule.get())
     app._apply_health({"latest_reports": _schedule_reports, "summary_schedule": {
         "state": "failed", "kind": "monthly", "message": "缺少来源日报，请查看日志"}})
     check("相同报告不重复刷新且失败原因可见", _refresh_reports.call_count == 1
@@ -691,7 +711,7 @@ with tempfile.TemporaryDirectory(dir=TEST_ROOT) as _tmp:
     _Img.new("RGB", (20, 20), "white").save(_qr)
     _old = time.time() - 30
     os.utime(_qr, (_old, _old))
-    app.cfg["napcat"] = {"restart_script": "tools/重启协议端.bat"}  # 没有 dir，靠自动发现
+    app.cfg["napcat"] = {}  # 没有 dir，靠自动发现
 
     def _fake_restart(cfg):
         # 新码在提权调用返回前写出，监视线程开始时文件已经存在。
@@ -1186,10 +1206,11 @@ with patch("msgx.ui.settings.credentials.read", return_value="") as _read_key, \
           and not _save_key.called and _read_key.call_args.args == ("https://other.invalid/v1",))
 app.v_api_key.set(_fake_key)
 with patch("msgx.ui.settings.filedialog.asksaveasfilename", return_value="fake-api.yaml"), \
+        patch("msgx.ui.settings.credentials.read", return_value=_fake_key), \
         patch("msgx.gui.Path.write_text") as _write:
     app.export_api_config()
     _export = yaml_config.loads(_write.call_args.args[0])
-    check("导出只含公开配置，不含未保存密钥", set(_export) == set(api_settings.DEFAULTS)
+    check("导出公开参数与凭据引用，不含明文密钥", set(_export) == set(api_settings.DEFAULTS) | {"profile_id", "credential_ref"}
           and _fake_key not in _write.call_args.args[0])
 with patch("msgx.ui.settings.filedialog.askopenfilename", return_value="fake-api.yaml"), \
         patch("msgx.gui.Path.read_text", return_value=yaml_config.dumps(api_settings.DEFAULTS)):
@@ -1202,7 +1223,12 @@ with patch("msgx.ui.settings.filedialog.askopenfilename", return_value="fake-api
     check("拒绝含密钥配置文件且错误不回显密钥", "导入失败" in app.status.get() and _fake_key not in app.status.get())
 with patch("msgx.ui.settings.credentials.delete") as _delete:
     app.delete_api_key()
-    check("删除仅作用于当前接口", _delete.call_args.args == ("https://api.openai.com/v1",))
+    check("待保存导入草稿不会误删当前档案密钥", not _delete.called)
+    check("旧文件创建独立待保存档案", app._api_import["legacy"] and app.save_api_profile()
+          and app._api_selected.startswith("import_"))
+    app.delete_api_key()
+    check("明确删除仅作用于导入档案", _delete.call_args.args == ("https://api.openai.com/v1",)
+          and _delete.call_args.kwargs["profile_id"] == app._api_selected)
 app.v_api["base_url"].set("http://other.invalid/v1")
 with patch("msgx.ui.settings.credentials.save") as _save_key, patch("msgx.gui.prefs_mod.save") as _save_prefs:
     check("无效地址禁止保存", not app.save_prefs() and not _save_key.called and not _save_prefs.called)
@@ -1240,9 +1266,11 @@ with patch("msgx.gui.prefs_mod.save") as _save_prefs, patch("msgx.ui.settings.cr
         app.reload_prefs()
         check("重新加载保留选择与配置", app._api_selected == "openai"
               and app.v_api["model"].get() == "my-openai-model")
+    _previous_profiles = dict(app._api_profiles)
     app.add_api_profile()
     check("可新增自定义且不覆盖内置配置", app._api_selected == "custom_1"
-          and len(app._api_profiles) == 3 and not app.v_api_key.get())
+          and {k:v for k,v in app._api_profiles.items() if k != "custom_1"} == _previous_profiles
+          and not app.v_api_key.get())
     app.v_api["provider"].set("自定义测试平台")
     app.v_api_key.set(_fake_key)
     app.save_api_profile()

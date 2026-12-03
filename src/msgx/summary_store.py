@@ -98,7 +98,7 @@ class SummaryStore:
 
     def report_history(self, kinds: tuple | list, limit: int = 50) -> list[dict]:
         """阅读页按覆盖窗口读取成稿及批注；不迁移数据库、不重新生成摘要。"""
-        from .summary_review import get_review
+        from .summary_review import reviews_for_contents
 
         if not kinds:
             return []
@@ -107,8 +107,9 @@ class SummaryStore:
             f" FROM summaries WHERE kind IN ({','.join('?' for _ in kinds)})"
             " ORDER BY window_end DESC,window_start DESC,created_at DESC,id DESC LIMIT ?",
             (*kinds, limit))]
+        reviews = reviews_for_contents(self.conn, [(i["id"], i["content"]) for i in items])
         for item in items:
-            item["review"] = get_review(self.conn, item["id"], item["content"] or "")
+            item["review"] = reviews[item["id"]]
         return items
 
     def summary_for_window(self, kind: str, start: int, end: int) -> sqlite3.Row | None:
@@ -169,18 +170,92 @@ class SummaryStore:
         self.conn.commit()
         return cur.rowcount == 1
 
-    def retry_summary_job(self, kind: str, start: str, end: str, revision: float, now: float) -> bool:
-        cur = self.conn.execute(
-            "UPDATE summary_jobs SET state='pending',attempts=0,next_attempt_at=0,error='',updated_at=?"
-            " WHERE kind=? AND start_date=? AND end_date=? AND state='blocked' AND updated_at=?",
-            (now, kind, start, end, revision))
-        self.conn.commit()
-        return cur.rowcount == 1
+    def retry_summary_job(self, kind: str, start: str, end: str, revision: float, now: float, *, mode="retry") -> bool:
+        """抢占同一版失败任务，把确认、旧请求的处置与入队作为一次事务。"""
+        if mode not in ("retry", "retrieve", "regenerate"):
+            raise ValueError("未知的摘要恢复操作")
+        key = (kind, start, end)
+        where = " WHERE kind=? AND start_date=? AND end_date=?"
+        with self.conn:
+            changed = self.conn.execute(
+                "UPDATE summary_jobs SET state='pending',attempts=0,next_attempt_at=0,error='',updated_at=?"
+                + where + " AND state='blocked' AND updated_at=?", (now, *key, revision))
+            if not changed.rowcount:
+                return False
+            if mode == "regenerate":
+                # 已核实的 404，或已持久化且记过账的服务端失败终态，可经单独确认替换。
+                self._release_replacement_snapshot(key)
+                archived = self.conn.execute(
+                    "INSERT INTO summary_request_replacements"
+                    "(kind,start_date,end_date,response_id,request_id,started_at,confirmed_at,profile_id,model,signature,metadata,prior_status,error_code)"
+                    " SELECT kind,start_date,end_date,response_id,request_id,started_at,?,"
+                    " json_extract(metadata,'$.active_api_profile'),json_extract(metadata,'$.api.model'),"
+                    " json_extract(metadata,'$.signature'),metadata,coalesce(json_extract(nullif(result,''),'$.response_status'),'not_found'),"
+                    " coalesce(json_extract(nullif(result,''),'$.response_error_code'),'') FROM summary_requests"
+                    + where + " AND response_id<>'' AND ((lookup_missing=1 AND result='' AND accounted=0)"
+                    " OR (accounted=1 AND json_extract(nullif(result,''),'$.response_status') IN ('failed','cancelled')))"
+                    " AND json_type(metadata,'$.report_info.prepared.blocks')='array'", (now, *key))
+                if not archived.rowcount:
+                    raise ValueError("请先核对原响应状态和保存的材料，再确认重新生成")
+                self.conn.execute("DELETE FROM summary_requests" + where, key)
+            elif mode == "retrieve":
+                retained = self.conn.execute("UPDATE summary_requests SET lookup_missing=0" + where
+                                             + " AND response_id<>'' AND (result='' OR accounted=0)", key)
+                if not retained.rowcount:
+                    raise ValueError("原请求状态已变化，请刷新")
+            else:
+                # 旧客户端的普通补生成继续保留已接受、尚无结果的 ID。
+                terminal = self.conn.execute("SELECT json_extract(nullif(result,''),'$.response_status'), accounted,"
+                                             " response_id<>'' AND json_type(metadata,'$.report_info.prepared.blocks')='array' FROM summary_requests"
+                                             + where, key).fetchone()
+                if terminal and terminal[2] and terminal[0] in ("failed", "cancelled"):
+                    if terminal[1]:
+                        raise ValueError("服务端已结束这份请求，请单独确认使用原材料重新生成")
+                    return True  # 已保存终态、尚未记账，此次只完成本地恢复。
+                discarded = self.conn.execute("DELETE FROM summary_requests" + where +
+                    " AND result<>'' AND json_extract(result,'$.choices[0].finish_reason')<>'stop'", key)
+                if discarded.rowcount:
+                    self._release_replacement_snapshot(key)  # 已知终态失败，沿用普通补报重新选择档案/输出预算。
+                self.conn.execute("DELETE FROM summary_requests" + where + " AND response_id=''", key)
+                self.conn.execute("UPDATE summary_requests SET lookup_missing=0" + where, key)
+        return True
 
     def summary_jobs_in_state(self, *states: str) -> list[dict]:
         marks = ",".join("?" for _ in states)
         return [dict(row) for row in self.conn.execute(
-            f"SELECT * FROM summary_jobs WHERE state IN ({marks}) ORDER BY updated_at DESC", states)]
+            "SELECT j.*,CASE WHEN j.state IN ('pending','running','retry','blocked') AND r.response_id<>'' AND r.result='' THEN"
+            " CASE WHEN j.state='blocked' AND r.lookup_missing=1 AND r.accounted=0 THEN 'missing' ELSE 'retrieve' END"
+            " WHEN j.state='blocked' AND r.response_id<>'' AND r.accounted=1"
+            " AND json_extract(nullif(r.result,''),'$.response_status') IN ('failed','cancelled')"
+            " AND json_type(r.metadata,'$.report_info.prepared.blocks')='array' THEN 'terminal'"
+            " WHEN j.state='blocked' AND r.response_id<>'' AND r.result<>'' AND r.accounted=0 THEN 'retrieve'"
+            " ELSE 'retry' END AS recovery_action,"
+            " CASE WHEN j.state='blocked' THEN json_extract(nullif(r.result,''),'$.response_status') END AS provider_status,"
+            " CASE WHEN j.state='blocked' THEN json_extract(nullif(r.result,''),'$.response_error_code') END AS provider_code"
+            " FROM summary_jobs j LEFT JOIN summary_requests r USING(kind,start_date,end_date)"
+            f" WHERE j.state IN ({marks}) ORDER BY j.updated_at DESC", states)]
+
+    def mark_response_missing(self, key, response_id):
+        with self.conn:
+            self.conn.execute("UPDATE summary_requests SET lookup_missing=1 WHERE kind=? AND start_date=? AND end_date=?"
+                              " AND response_id=? AND result='' AND accounted=0"
+                              " AND json_type(metadata,'$.report_info.prepared.blocks')='array'", (*key, response_id))
+
+    def replacement_snapshot(self, key):
+        """重新生成沿用原快照，包括已被清理的历史消息和分块恢复所需的完整材料。"""
+        row = self.conn.execute(
+            "SELECT metadata FROM summary_request_replacements WHERE kind=? AND start_date=? AND end_date=?"
+            " AND metadata<>'' ORDER BY confirmed_at DESC LIMIT 1", key).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def queued_frozen_periods(self, through):
+        """旧请求和已单独确认的替换，即使早于当前调度基线也有待处理的材料。"""
+        return self.conn.execute(
+            "SELECT j.kind,j.start_date,j.end_date FROM summary_jobs j"
+            " WHERE j.state IN ('pending','retry','waiting') AND j.end_date<=? AND ("
+            " EXISTS(SELECT 1 FROM summary_requests r WHERE (r.kind,r.start_date,r.end_date)=(j.kind,j.start_date,j.end_date)"
+            " AND r.response_id<>'') OR EXISTS(SELECT 1 FROM summary_request_replacements h WHERE"
+            " (h.kind,h.start_date,h.end_date)=(j.kind,j.start_date,j.end_date) AND h.metadata<>''))", (through,))
 
     def latest_period_summary(self, kind: str):
         return self.conn.execute("SELECT * FROM summaries WHERE kind=? ORDER BY window_end DESC,id DESC LIMIT 1", (kind,)).fetchone()
@@ -201,7 +276,7 @@ class SummaryStore:
 
     def update_summary_request(self, key: tuple, *, response_id: str = "", request_id: str = "", result: dict | None = None,
                                submitted_tier: str = "") -> None:
-        self.conn.execute("UPDATE summary_requests SET response_id=CASE WHEN ?<>'' THEN ? ELSE response_id END,"
+        self.conn.execute("UPDATE summary_requests SET lookup_missing=0,response_id=CASE WHEN ?<>'' THEN ? ELSE response_id END,"
                           "request_id=CASE WHEN ?<>'' THEN ? ELSE request_id END,result=COALESCE(?,result),"
                           "metadata=CASE WHEN ?<>'' THEN json_set(metadata,'$.submitted_service_tier',?) ELSE metadata END"
                           " WHERE kind=? AND start_date=? AND end_date=?",
@@ -210,6 +285,12 @@ class SummaryStore:
                            submitted_tier, submitted_tier, *key))
         self.conn.commit()
 
-    def clear_summary_request(self, key: tuple) -> None:
-        self.conn.execute("DELETE FROM summary_requests WHERE kind=? AND start_date=? AND end_date=?", key)
-        self.conn.commit()
+    def _release_replacement_snapshot(self, key):
+        self.conn.execute("UPDATE summary_request_replacements SET metadata='' WHERE kind=? AND start_date=? AND end_date=?"
+                          " AND metadata<>''", key)
+
+    def clear_summary_request(self, key: tuple, *, completed=False) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM summary_requests WHERE kind=? AND start_date=? AND end_date=?", key)
+            if completed:
+                self._release_replacement_snapshot(key)

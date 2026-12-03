@@ -102,16 +102,42 @@ export function mount(container, app) {
     }
   }
 
+  function recoveryControls(job, label) {
+    const period = job.start_date + ' — ' + job.end_date
+    if (job.recovery_action === 'missing' || job.recovery_action === 'terminal') {
+      const missing = job.recovery_action === 'missing'
+      const reason = missing ? '服务端找不到原响应（404）' : job.error
+      return [el('small', {'data-tone':'failure'}, reason + '。重新生成可能再次计费。'),
+        missing ? button('查询原结果', () => operate('status.retrySummary', {...job, retrieve_only: true})) : null,
+        button('重新生成' + label, async () => {
+          if (await app.confirm('重新生成' + label, period + '：' + reason + '。将使用原任务保存的材料和模型档案发起新请求，本次可能再次计费。')) {
+            await operate('status.regenerateSummary', {...job, confirmed: true})
+          }
+        })]
+    }
+    if (job.recovery_action === 'retrieve') {
+      const query = button('查询原结果', () => operate('status.retrySummary', {...job, retrieve_only: true}))
+      const legacy = /^HTTP 404\b/.test(job.error || '')
+      return [legacy ? el('small', {}, '旧记录提示 HTTP 404，请先查询原结果。') : null, query]
+    }
+    return button('确认补生成', async () => {
+      if (await app.confirm('补生成摘要', '补生成 ' + period + ' 的摘要。原请求可能已计费，重新生成可能重复收费。')) {
+        await operate('status.retrySummary', job)
+      }
+    })
+  }
+
   function renderReports(health) {
     const task = health.summary_schedule || {}
     const { failures = [], next_runs: nextRuns = {} } = task
     const latest = health.latest_reports || {}
-    const signature = JSON.stringify([health.ok, task.state, task.kind, latest, nextRuns, failures])
+    const signature = JSON.stringify([health.ok, task.state, task.kind, task.start_date, task.end_date,
+      task.awaiting_response, latest, nextRuns, failures])
     if (shownReports === signature) return
     shownReports = signature
     // 右栏顶部只显示调度进度，任务错误和补生成归到对应报告。
-    const pending = { pending: '等待调度', waiting: '等待前置摘要', settling: '正在等待消息入库',
-      running: '正在生成' }
+    const pending = { pending: task.awaiting_response ? '等待查询原结果' : '等待调度', waiting: '等待前置摘要', settling: '正在等待消息入库',
+      running: task.awaiting_response ? '后台请求已受理' : '正在生成' }
     schedule.textContent = health.ok ? pending[task.state] || '' : '服务停止时暂停调度。'
     schedule.dataset.tone = pending[task.state] && health.ok ? 'pending' : ''
     reports.replaceChildren(...Object.entries(summaries).map(([kind, label]) => {
@@ -119,12 +145,22 @@ export function mount(container, app) {
       const next = nextRuns[kind]
       const blocked = failures.filter(job => job.kind === kind && job.state === 'blocked')
         .sort((a, b) => b.end_date.localeCompare(a.end_date))
+      const queued = failures.filter(job => job.kind === kind && job.state === 'pending' && job.recovery_action !== 'retrieve')
+        .sort((a, b) => a.start_date.localeCompare(b.start_date))
+      const byReason = Map.groupBy(queued, job => job.error || '已入队，等待接收服务处理')
       const latestFailure = blocked.find(job => !item || job.end_date > item.end_date)
       const failureTitle = (job) => ['生成失败', job.start_date + ' — ' + job.end_date, job.error].filter(Boolean).join(' · ')
       const marker = job => el('span', { className: 'summary-failure-light', role: 'img',
         title: failureTitle(job), 'aria-label': failureTitle(job) })
-      const waitingRetry = failures.find(job => job.kind === kind && job.state === 'retry')
-      const progress = task.state === 'running' && task.kind === kind ? '正在生成' : waitingRetry ? '等待自动重试' : ''
+      const retries = failures.filter(job => job.kind === kind && job.state === 'retry')
+      const checking = failures.filter(job => job.kind === kind && job.recovery_action === 'retrieve' &&
+        (job.state === 'pending' || job.state === 'retry'))
+      let progress = ''
+      if (task.state === 'running' && task.kind === kind) {
+        progress = task.awaiting_response ? task.start_date + ' — ' + task.end_date + ' · 正在查询原响应' : '正在生成'
+      } else if (retries.some(job => job.recovery_action !== 'retrieve')) {
+        progress = '等待自动重试'
+      }
       return el('li', {},
         el('div', { className: 'status-summary-heading' },
           el('strong', {}, label, latestFailure && marker(latestFailure)),
@@ -134,19 +170,25 @@ export function mount(container, app) {
         ] : '暂无完成记录'),
         progress && el('small', { 'data-tone': 'pending' }, progress),
         next && el('small', {}, '下次 ' + dateFormat.format(new Date(next))),
+        checking.map(job => el('div', { className: 'summary-poll' },
+          el('small', { 'data-tone': 'pending' }, job.start_date + ' — ' + job.end_date + ' · 已受理，等待取回'),
+          job.error ? el('small', {}, job.error) : null,
+          job.next_attempt_at > 0 ? el('small', {}, '预计下次查询 ' + date(job.next_attempt_at)) : null)),
+        Array.from(byReason, ([reason, jobs]) => el('div', { className: 'summary-queue' },
+          el('small', { 'data-tone': 'pending' }, `等待生成 · ${jobs.length} 份`),
+          jobs.map(job => el('small', { className: 'status-summary-period' }, job.start_date + ' — ' + job.end_date)),
+          el('small', {}, reason))),
         blocked.map(job => el('div', { className: 'summary-retry', title: failureTitle(job) },
           el('small', { 'data-tone': 'failure' }, job === latestFailure ? null : marker(job),
             job.start_date + ' — ' + job.end_date),
-          button('确认补生成', async () => {
-            if (await app.confirm('补生成摘要', '补生成 ' + job.start_date + ' — ' + job.end_date + ' 的摘要。原请求可能已计费，重新生成可能重复收费。')) {
-              await operate('status.retrySummary', job)
-            }
-          }))))
+          /HTTP 401\b|code=invalid_api_key\b/.test(job.error || '') ?
+            el('small', { 'data-tone': 'failure' }, '密钥认证失败，请在「设置 → 模型与 API 密钥」核对摘要档案') : null,
+          recoveryControls(job, label))))
     }))
   }
 
   async function refresh() {
-    if (!live || loading) return
+    if (document.hidden || !live || loading) return
     loading = true
     const epoch = statusEpoch
     try {
@@ -174,7 +216,8 @@ export function mount(container, app) {
       metrics.replaceChildren(...entries.map(([label, value, detail]) => el('div', {},
         el('span', { className: 'muted' }, label), el('strong', {}, value), detail && el('small', {}, detail))))
       mode.textContent = [
-        h.ok ? [h.api_provider, h.api_model, h.llm_available ? '模型可用' : '模型未配置'].filter(Boolean).join(' · ') : '',
+        h.ok ? [h.api_provider, h.api_model, h.api_account_label, h.api_profile && '[' + h.api_profile + ']',
+          h.api_auth_error || (h.llm_available ? '模型密钥已配置' : '模型未配置')].filter(Boolean).join(' · ') : '',
         b.platform_error, h.image_analysis?.message,
       ].filter(Boolean).join(' · ')
       renderReports(h)
@@ -197,6 +240,7 @@ export function mount(container, app) {
 
   enable()
   void refresh()
+  document.addEventListener('visibilitychange', refresh)
   const timer = setInterval(refresh, 2000)
-  return () => { live = false; clearInterval(timer); cleanupMessages() }
+  return () => { live = false; clearInterval(timer); document.removeEventListener('visibilitychange', refresh); cleanupMessages() }
 }

@@ -55,7 +55,7 @@ def build_env() -> dict:
 
 
 def main() -> int:
-    if not GUI_ENTRY.is_file() or not (PROJECT_DIR / "src/msgx/gui.py").is_file():
+    if not GUI_ENTRY.is_file() or not (PROJECT_DIR / "src/msgx/electron_launcher.py").is_file():
         _report(
             "找不到界面程序。",
             f"期望位置：{GUI_ENTRY}\n\n"
@@ -77,7 +77,7 @@ def main() -> int:
                 name = conda_runtime.environment_name()
                 _report("项目 Conda 环境或界面启动失败。",
                         f"环境：{name}\n{detail}\n\n在项目目录的 PowerShell 中执行：\n"
-                        f"conda create -n {name} python=3.13 pip tk\n"
+                        f"conda create -n {name} python=3.13 pip\n"
                         f"conda run -n {name} --no-capture-output python -s -m pip --isolated install --no-user -e .\n"
                         "已有环境时先排查错误，不要覆盖；详见 README.md「快速开始」。")
                 return 1

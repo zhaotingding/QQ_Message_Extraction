@@ -6,6 +6,8 @@ import json
 import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
+from threading import RLock
 import sys
 import tempfile
 import unittest
@@ -17,7 +19,7 @@ from unittest.mock import AsyncMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from msgx import api_settings, credentials, prefs, security
 from msgx.config import DEFAULTS, api_key
-from msgx.llm import LLM, IncompleteResponse
+from msgx.llm import LLM, IncompleteResponse, APIRequestRejected, CredentialNotSubmitted
 from msgx.pipeline import Pipeline
 from msgx.store import Store
 from msgx.summarize import model_limits, Summarizer
@@ -55,7 +57,8 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.cfg = api_settings.apply(copy.deepcopy(DEFAULTS), {**api_settings.DEFAULTS, "service_tier": "default"})
-        self.cfg["app"]["db_path"] = str(Path(self.tmp.name) / "test.db")
+        root = Path(self.tmp.name)
+        self.cfg["app"].update(db_path=str(root / "test.db"), media_dir=str(root / "media"), report_dir=str(root / "reports"))
         self.store = Store(self.cfg["app"]["db_path"])
         self.llm = LLM(self.cfg, self.store)
         self.llm.configure(KEY)
@@ -183,6 +186,17 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         cost = (600 * .1 + 400 * .01 + 100 * .5) / 1000000 * 7
         self.assertAlmostEqual(self.store.cost_totals()["cost_cny"], cost)
 
+    async def test_auto_tier_uses_requested_rate(self):
+        value = self.response()
+        value["service_tier"] = "auto"
+        session = Mock()
+        session.post.return_value = Response(value)
+        with patch.object(self.llm, "session", AsyncMock(return_value=session)):
+            await self.llm.chat("x", "y", require_complete=True)
+        row = self.store.api_usage_details()["items"][0]
+        self.assertEqual(row["service_tier"], "auto")
+        self.assertGreater(row["cost_cny"], 0)
+
     async def test_tier_currency_and_utc_accounting_preserve_history(self):
         from datetime import datetime, timezone
         from contextlib import closing
@@ -286,6 +300,36 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot.cfg["filters"], original["filters"])
         self.assertEqual(self.cfg, original)
         self.assertIs(snapshot._session_owner, self.llm)
+
+    async def test_report_settings_reset_is_visible_to_next_task_and_preserves_base(self):
+        from msgx.summarize import DEFAULT_DIGEST_PROMPT, digest_system
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "desktop"), *sys.path]):
+            import settings_api
+
+        folder = Path(self.tmp.name)
+        for base_prompt in ("", "项目主配置的写法"):
+            with self.subTest(base=base_prompt):
+                base = copy.deepcopy(self.cfg)
+                base["summary"]["prompt"] = base_prompt
+                user = {"summary_prompt": "个人定制写法", "ui": {"theme": "light"}}
+                cfg = prefs.apply_to_config(base, user)
+                ctx = SimpleNamespace(root=folder, config_path=None, base_cfg=base, cfg=cfg,
+                                      prefs_file=folder/"prefs.yaml", prefs_lock=RLock(), reload_config=lambda: None)
+                prefs.save(user, ctx.prefs_file)
+                worker = LLM(cfg, self.store)
+                with patch.dict(os.environ, {prefs.ENV_PREFS: str(ctx.prefs_file)}):
+                    frozen = worker.snapshot()
+                    fields = {"section": "reports", "summaryPrompt": DEFAULT_DIGEST_PROMPT, "targetChars": "800",
+                              "promptEvolution": {"days": 7, "interval_days": 7, "enabled": False}}
+                    view = settings_api.handle(ctx, "settings.save", fields)
+                    raw = prefs.load_raw(ctx.prefs_file)
+                    self.assertEqual(raw["summary_prompt"], DEFAULT_DIGEST_PROMPT if base_prompt else "")
+                    self.assertEqual(view["summaryPrompt"], DEFAULT_DIGEST_PROMPT)
+                    self.assertEqual(raw["ui"], user["ui"])
+                    self.assertEqual(digest_system(800, worker.snapshot().cfg["summary"]["prompt"]), digest_system(800))
+                    self.assertEqual(frozen.cfg["summary"]["prompt"], user["summary_prompt"])
+                    settings_api.handle(ctx, "settings.save", {**fields, "summaryPrompt": ""})
+                    self.assertEqual(worker.snapshot().cfg["summary"]["prompt"], base_prompt)
 
     async def test_accounting_distinguishes_requested_tier_and_sanitizes_request_ids(self):
         value = self.response()
@@ -531,6 +575,106 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "未配置安全密钥"):
                 await self.llm.chat("x", "y")
         session.post.assert_not_called()
+
+    async def test_portable_credential_identity_and_legacy_isolation(self):
+        from msgx import yaml_config
+        profile = {**api_settings.DEFAULTS, "account_label": "项目甲"}
+        profiles = {"account_a": profile}
+        doc = api_settings.export_document(profiles, "account_a", profile)
+        with self.assertRaisesRegex(ValueError, "先保存"):
+            api_settings.export_document(profiles, "account_a", {**profile, "account_label": "另一账户"})
+        wire = yaml_config.dumps(doc)
+        self.assertNotIn(KEY, wire)
+        restored = api_settings.import_document(yaml_config.loads(wire))
+        self.assertEqual((restored["id"], restored["profile"]["account_label"]), ("account_a", "项目甲"))
+        self.assertEqual(restored["target"], credentials.target_name(profile["base_url"], "account_a"))
+        self.assertEqual(restored["fingerprint"], credentials.fingerprint(KEY))
+        with patch.object(credentials, "read", return_value=KEY+"new"):
+            with self.assertRaisesRegex(ValueError, "指纹"):
+                api_settings.restored_profile({}, restored["id"], restored["profile"], restored["fingerprint"])
+        with patch.object(credentials, "read", return_value=""):
+            api_settings.restored_profile({}, restored["id"], restored["profile"], restored["fingerprint"])
+            self.assertNotIn("fingerprint", api_settings.export_document(profiles, "account_a", profile)["credential_ref"])
+        for tampered in ({**doc, "profile_id": "another_id"}, {**doc, "base_url":"https://other.invalid"},
+                         {**doc, "api_key":KEY}, {**doc, "credential_ref":{**doc["credential_ref"], "key":KEY}}):
+            with self.assertRaises(ValueError) as err:
+                api_settings.import_document(tampered)
+            self.assertNotIn(KEY, str(err.exception))
+        legacy = api_settings.import_document({"provider":"旧配置"})
+        self.assertTrue(legacy["legacy"])
+        self.assertNotEqual(legacy["id"], "openai")
+        self.assertNotEqual(legacy["target"], credentials.target_name(profile["base_url"], "openai"))
+        self.assertNotEqual(api_settings.import_document({"provider":"旧配置"})["id"], legacy["id"])
+
+    async def test_desktop_import_is_draft_until_save_and_runtime_uses_original_scope(self):
+        from msgx import yaml_config
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
+        try:
+            import settings_api
+        finally:
+            sys.path.pop(0)
+        folder = Path(self.tmp.name)
+        ctx = SimpleNamespace(root=folder, base_cfg=self.cfg, prefs_file=folder/"prefs.yaml",
+                              prefs_lock=RLock(), reload_config=lambda: None)
+        profile = {**api_settings.DEFAULTS, "account_label":"项目乙"}
+        ctx.base_cfg = {**self.cfg, "api_profiles": {**self.cfg.get("api_profiles", {}), "openai":self.cfg["api"], "team_b":profile}}
+        source = folder/"portable.yaml"
+        vault = {"openai":KEY, "team_b":KEY+"second"}
+        def key_for(url, *, profile_id=""):
+            return vault.get(profile_id, "")
+        with patch.object(credentials, "read", side_effect=key_for), patch.dict(os.environ, {prefs.ENV_PREFS: str(ctx.prefs_file)}):
+            settings_api.handle(ctx, "settings.api.export", {"path":source, "id":"team_b", "profile":profile})
+            with patch.object(credentials, "read", side_effect=AssertionError("解析文件不应查询凭据")):
+                draft = settings_api.handle(ctx, "settings.api.import", {"path":source})
+            self.assertFalse(ctx.prefs_file.exists())
+            settings_api.handle(ctx, "settings.profile.restore", draft)
+            self.assertEqual(prefs.load_raw(ctx.prefs_file)["active_api_profile"], "team_b")
+            self.assertEqual(self.llm.snapshot().key, vault["team_b"])
+            self.assertNotIn(KEY, ctx.prefs_file.read_text(encoding="utf-8"))
+            settings_api.handle(ctx, "settings.profile.select", {"id":"openai"})
+            vault["team_b"] += "-rotated"
+            with self.assertRaisesRegex(ValueError, "指纹"):
+                settings_api.handle(ctx, "settings.profile.restore", draft)
+            self.assertEqual(self.llm.snapshot().key, vault["openai"])
+            source.write_text(yaml_config.dumps(profile), encoding="utf-8")
+            legacy = settings_api.handle(ctx, "settings.api.import", {"path":source})
+            settings_api.handle(ctx, "settings.profile.restore", legacy)
+            self.assertFalse(self.llm.snapshot().available)
+
+    async def test_invalid_key_is_attributed_and_only_unchanged_credential_is_blocked(self):
+        self.cfg.update(active_api_profile="team_a", api_profiles={"team_a":self.cfg["api"], "team_b":self.cfg["api"]})
+        self.cfg["api"]["account_label"] = "个人账户"
+        self.cfg["media"]["image_api_profile"] = "team_b"
+        vault = {"team_a":KEY, "team_b":KEY+"image"}
+        denied = Response({"error":{"code":"invalid_api_key", "message":"private " + KEY}}, status=401)
+        denied.headers["x-request-id"] = "req_fixture"
+        session = Mock()
+        session.post.side_effect = [denied, Response(self.response()), Response(self.response())]
+        with patch.object(credentials, "read", side_effect=lambda url, profile_id="": vault[profile_id]), \
+                patch.object(self.llm, "session", AsyncMock(return_value=session)), patch.dict(os.environ, {prefs.ENV_PREFS:""}):
+            with self.assertRaises(APIRequestRejected) as error:
+                await self.llm.snapshot().chat("summary", "text", require_complete=True)
+            self.assertIn("team_a", str(error.exception))
+            self.assertIn("个人账户", str(error.exception))
+            self.assertIn("invalid_api_key", str(error.exception))
+            self.assertNotIn(KEY, str(error.exception))
+            bad = self.llm.snapshot()
+            self.assertFalse(bad.available)
+            with self.assertRaises(CredentialNotSubmitted):
+                await bad.chat("summary", "second", require_complete=True)
+            self.assertEqual(session.post.call_count, 1)
+            rows = self.store.api_usage_details()["items"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["request_id"], "req_fixture")
+            image = self.llm.snapshot("image")
+            self.assertTrue(image.available)
+            await image.chat("image", "text", require_complete=True)
+            self.assertEqual(session.post.call_args.kwargs["headers"]["Authorization"], "Bearer "+vault["team_b"])
+            vault["team_a"] = KEY+"fixed"
+            self.assertEqual(await bad.chat("summary", "retry", require_complete=True), "完整摘要")
+            self.assertEqual(session.post.call_args.kwargs["headers"]["Authorization"], "Bearer "+vault["team_a"])
+            self.assertFalse(self.llm.snapshot().authentication_issue)
+            self.assertEqual(session.post.call_count, 3)
 
     async def test_stream_disconnect_does_not_repeat_billable_request(self):
         class Broken(Response):

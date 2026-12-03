@@ -111,7 +111,17 @@ CREATE TABLE IF NOT EXISTS summary_requests (
   metadata TEXT NOT NULL,
   result TEXT NOT NULL DEFAULT '',
   accounted INTEGER NOT NULL DEFAULT 0,
+  lookup_missing INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(kind,start_date,end_date)
+);
+
+CREATE TABLE IF NOT EXISTS summary_request_replacements (
+  kind TEXT NOT NULL, start_date TEXT NOT NULL, end_date TEXT NOT NULL,
+  response_id TEXT NOT NULL, request_id TEXT NOT NULL, started_at REAL NOT NULL,
+  confirmed_at REAL NOT NULL, profile_id TEXT NOT NULL, model TEXT NOT NULL,
+  signature TEXT NOT NULL, metadata TEXT NOT NULL,
+  prior_status TEXT NOT NULL DEFAULT 'not_found', error_code TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(kind,start_date,end_date,response_id,confirmed_at)
 );
 
 CREATE TABLE IF NOT EXISTS alerts (
@@ -251,6 +261,9 @@ class Store(MessageStore, SummaryStore, TopicStore, UsageStore, ImageAnalysisSto
                            ("request_id", "TEXT NOT NULL DEFAULT ''"), ("pricing", "TEXT NOT NULL DEFAULT ''"),
                            ("cache_write_tokens", "INTEGER"))),
             ("summaries", (("source_sig", "TEXT NOT NULL DEFAULT ''"),)),
+            ("summary_requests", (("lookup_missing", "INTEGER NOT NULL DEFAULT 0"),)),
+            ("summary_request_replacements", (("prior_status", "TEXT NOT NULL DEFAULT 'not_found'"),
+                                              ("error_code", "TEXT NOT NULL DEFAULT ''"))),
             ("message_images", IMAGE_COLUMNS),
         ):
             cols = {c[1] for c in self.conn.execute(f"PRAGMA table_info({table})")}
@@ -266,6 +279,8 @@ class Store(MessageStore, SummaryStore, TopicStore, UsageStore, ImageAnalysisSto
                           " WHERE media_state='done' AND media_path<>''")  # 新规则扫完后直接命中空范围，不每轮遍历旧 done。
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_image_auto ON message_images(auto_state,screen_score,id)"
                           " WHERE screen_state='done' AND vision_state<>'ok'")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_image_hash ON message_images(media_hash)"
+                          " WHERE media_state='done' AND media_hash<>''")
         self._migrate_accounts(backfill=version < 705)
         if links_missing:
             self.conn.execute("ALTER TABLE messages ADD COLUMN mentioned_ids TEXT NOT NULL DEFAULT '[]'")
@@ -368,8 +383,13 @@ class Store(MessageStore, SummaryStore, TopicStore, UsageStore, ImageAnalysisSto
             self.conn.execute("INSERT OR IGNORE INTO group_accounts SELECT group_id,received_by FROM messages WHERE received_by<>''")
 
     def stats(self) -> dict:
+        now = time.monotonic()
+        revision = (self.conn.total_changes, self.conn.execute("PRAGMA data_version").fetchone()[0])
+        cached = getattr(self, "_stats_cache", None)
+        if not self.conn.in_transaction and cached and cached[0] == revision and now - cached[1] < 3:
+            return cached[2].copy()
         q = lambda sql, *a: self.conn.execute(sql, a).fetchone()[0]  # noqa: E731
-        return {
+        values = {
             "groups": q("SELECT COUNT(*) FROM groups"),
             "messages": q("SELECT COUNT(*) FROM messages"),
             "messages_pending_media": q("SELECT COUNT(*) FROM messages WHERE media_state='pending'"),
@@ -385,3 +405,6 @@ class Store(MessageStore, SummaryStore, TopicStore, UsageStore, ImageAnalysisSto
                 f" AND media_path<>'' AND COALESCE(vision_tries,0) < {int(VISION_MAX_TRIES)}"
             ),
         }
+        if not self.conn.in_transaction:
+            self._stats_cache = revision, now, values
+        return values.copy()

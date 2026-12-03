@@ -152,12 +152,19 @@ class RealtimeGuiTests(unittest.TestCase):
             self.assertEqual(str(panel._confirm_button["state"]), "disabled", "只勾核对、没勾群时不许发")
             panel._confirm_button.invoke()
             request.assert_not_called()
-            panel._group_vars["22"].set(True)
-            panel._refresh_selection()
+            choice = next(c for c in self._find(panel.window, ttk.Checkbutton) if "（22）" in str(c["text"]))
+            choice.invoke()
+            self.assertFalse(panel._ack.get(), "更改范围后必须再次核对")
+            self.assertEqual(str(panel._confirm_button["state"]), "disabled")
+            panel._ack_check.invoke()
             self.assertIn("1 个群", str(panel._confirm_button["text"]))
             panel._confirm_button.invoke()
             request.assert_called_once_with("confirm", {"token": "token-once", "confirmed": True, "groups": ["22"]})
-            self.assertEqual(self.app.prefs.get("broadcast_groups"), ["22"], "勾选结果要记住")
+            self.assertNotEqual(self.app.prefs.get("broadcast_groups"), ["22"])
+            job = {"id": "fixture", "kind": "broadcast", "account": "100", "state": "completed", "groups": [
+                {"group_id": "22", "group_name": "同名", "state": "sent"}]}
+            panel.receive(panel.page.proc, "confirm", {"ok": True, "result": job})
+            self.assertEqual(self.app.prefs.get("broadcast_groups"), ["22"], "只记住服务接受的群")
 
     def test_broadcast_confirmation_restores_last_selection(self):
         panel = self.app.group_operations
@@ -166,14 +173,14 @@ class RealtimeGuiTests(unittest.TestCase):
                    "groups": [{"group_id": "11", "group_name": "甲"}, {"group_id": "22", "group_name": "乙"}], "text": "正文"}
         panel.show_confirmation(preview)
         self.assertEqual(panel._selected_groups(), ["22"], "只恢复仍在候选里的群")
-        panel._check_all(True)
-        self.assertEqual(panel._selected_groups(), ["11", "22"])
-        panel._check_all(False)
+        buttons = [str(c["text"]) for c in self._find(panel.window, ttk.Button)]
+        self.assertNotIn("全选", buttons)
+        panel._clear_selection()
         self.assertEqual(panel._selected_groups(), [])
 
     def test_cancel_confirmation_never_submits(self):
         panel = self.app.group_operations
-        preview = {"token": "cancel", "kind": "leave", "account": "100", "excluded": [], "message_count": 12,
+        preview = {"token": "cancel", "kind": "leave", "account": "100", "excluded": [], "history_policy": "retain", "message_count": 12,
                    "groups": [{"group_id": "11", "group_name": "测试群"}], "text": ""}
         with patch.object(panel, "request") as request:
             panel.show_confirmation(preview)
@@ -182,6 +189,14 @@ class RealtimeGuiTests(unittest.TestCase):
             cancel.invoke()
             request.assert_not_called()
             self.assertFalse(panel.busy)
+
+    def test_legacy_service_cannot_offer_history_preserving_leave(self):
+        panel = self.app.group_operations
+        with patch.object(panel, "request") as request:
+            panel.show_confirmation({"kind":"leave","groups":[{"group_id":"11","group_name":"测试群"}]})
+            self.assertIsNone(panel.window)
+            self.assertIn("保留历史", self.app.status.get())
+            request.assert_not_called()
 
     def test_finished_broadcast_status_shows_counts_only_and_keeps_reason_in_table(self):
         panel = self.app.group_operations

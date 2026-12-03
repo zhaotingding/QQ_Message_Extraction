@@ -303,17 +303,16 @@
       ${EndIf}
       Return
       msgxRelocationUninstallFailed:
-      MessageBox MB_OK|MB_ICONSTOP "原程序未能完成卸载，迁移已停止。新目录没有安装程序。" /SD IDOK
+      Call MsgxCleanupStage
+      !insertmacro MsgxInstallError "原程序未能完成卸载，迁移已停止。新目录没有安装程序。"
       SetErrorLevel 2
       Quit
     ${EndIf}
 
-    ; 原位覆盖保留 electron-builder 原来的卸载结果处理。
-    IfErrors 0 +3
-    DetailPrint `Uninstall was not successful. Not able to launch uninstaller!`
-    Return
-    ${If} $R0 != 0
-      MessageBox MB_OK|MB_ICONEXCLAMATION "$(uninstallFailed): $R0"
+    ${If} ${Errors}
+    ${OrIf} $R0 != 0
+      Call MsgxCleanupStage
+      !insertmacro MsgxInstallError "$(uninstallFailed): $R0"
       DetailPrint `Uninstall was not successful. Uninstaller error code: $R0.`
       SetErrorLevel 2
       Quit
@@ -325,7 +324,8 @@
       ClearErrors
       Rename "$MsgxProtocolStage" "$INSTDIR\NapCat"
       ${If} ${Errors}
-        MessageBox MB_ICONSTOP "无法将 QQ 组件写入所选安装目录，请检查文件占用后重试。" /SD IDOK
+        Call MsgxCleanupStage
+        !insertmacro MsgxInstallError "无法将 QQ 组件写入所选安装目录，请检查文件占用后重试。"
         SetErrorLevel 2
         Quit
       ${EndIf}
@@ -357,6 +357,9 @@
       Exec '"$INSTDIR\${APP_EXECUTABLE_FILENAME}" --updated'
     ${EndIf}
   !macroend
+  Function .onInstFailed
+    Call MsgxCleanupStage
+  FunctionEnd
   Function .onGUIEnd
     Call MsgxCleanupStage
   FunctionEnd

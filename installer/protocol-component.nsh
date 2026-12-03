@@ -2,6 +2,13 @@
 Var MsgxWantProtocol
 Var MsgxProtocolBox
 Var MsgxProtocolStage
+!macro MsgxInstallError MESSAGE
+  ${If} ${isUpdated}
+    MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}"
+  ${Else}
+    MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}" /SD IDOK
+  ${EndIf}
+!macroend
 !macro MsgxRuntimeFile NAME
   File /oname=$MsgxProtocolStage\${NAME} "${PROTOCOL_SUPPORT}\${NAME}"
 !macroend
@@ -39,10 +46,7 @@ Function MsgxPrepareProtocol
   StrCpy $R4 "$LOCALAPPDATA\${APP_FILENAME}-components\${PROTOCOL_HASH}"
   StrCpy $R1 "$R4\${PROTOCOL_NAME}"
   IfFileExists "$R1" 0 adjacent
-  Push "SHA2-256"
-  Push "$R1"
-  StdUtils::HashFile
-  Pop $0
+  ${StdUtils.HashFile} $0 "SHA2-256" "$R1"
   StrCmp $0 "${PROTOCOL_HASH}" stage
   adjacent:
   ReadEnvStr $R2 MSGX_SETUP_ORIGIN
@@ -53,8 +57,18 @@ Function MsgxPrepareProtocol
   IfFileExists "$R1" stage
   network:
   StrCpy $R1 "$PLUGINSDIR\${PROTOCOL_NAME}"
-  inetc::get /CAPTION "下载 QQ 消息接收组件" "${PROTOCOL_URL}" "$R1" /END
+  inetc::get /CAPTION "从上游下载 QQ 消息接收组件" "${PROTOCOL_URL}" "$R1" /END
   Pop $0
+  StrCmp $0 "Cancelled" cancelled
+  StrCmp $0 "OK" 0 backup
+  ${StdUtils.HashFile} $0 "SHA2-256" "$R1"
+  StrCmp $0 "${PROTOCOL_HASH}" stage
+  backup:
+  ; 备用源使用相同的固定摘要；先丢弃下载不完整或内容错误的临时文件。
+  Delete "$R1"
+  inetc::get /CAPTION "从项目备份下载 QQ 消息接收组件" "${PROTOCOL_BACKUP_URL}" "$R1" /END
+  Pop $0
+  StrCmp $0 "Cancelled" cancelled
   StrCmp $0 "OK" stage failed
   stage:
   ${GetParent} "$INSTDIR" $R2
@@ -81,9 +95,12 @@ Function MsgxPrepareProtocol
   CreateDirectory "$R4"
   CopyFiles /SILENT "$R1" "$R4"
   Goto done
+  cancelled:
+  SetErrorLevel 1
+  Quit
   failed:
   Call MsgxCleanupStage
-  MessageBox MB_ICONSTOP "QQ 组件准备失败，请检查网络、磁盘空间及组件校验，再重试安装。" /SD IDOK
+  !insertmacro MsgxInstallError "QQ 组件准备失败，请检查网络、磁盘空间及组件校验，再重试安装。"
   SetErrorLevel 2
   Quit
   done:

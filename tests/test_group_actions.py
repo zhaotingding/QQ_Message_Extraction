@@ -8,13 +8,12 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from msgx.group_actions import GroupActions
 from msgx.models import Msg
-from msgx.onebot import _group_operation, _group_operation_status
+from msgx.onebot import build_app
 from msgx.protocol_session import ActionRejected, ProtocolSession
 from msgx.pipeline import Pipeline
 from msgx.store import Store
@@ -325,22 +324,85 @@ class GroupActionTests(unittest.IsolatedAsyncioTestCase):
         self.store.conn.execute("INSERT INTO alerts(group_id,level) VALUES('11','notice')")
         self.store.conn.commit()
 
-    async def test_leave_success_cleans_only_selected_group_and_keeps_reports(self):
+    async def test_leave_success_retains_history_and_only_archives_confirmed_account(self):
         self.seed_messages()
-        before = [tuple(row) for row in self.store.conn.execute("SELECT * FROM summaries")]
+        self.store.upsert_group("11", "同名交流群", "200")
+        self.store.sync_account_groups("200", {"11"})
+        self.store.conn.execute("INSERT INTO message_receipts SELECT '200',group_id,msg_id,message_row FROM message_receipts WHERE group_id='11'")
+        self.store.conn.execute("UPDATE message_images SET ocr_text='原OCR',vision_text='原语义',media_path='fixture.png'")
+        self.store.conn.commit()
+        tables = ("messages", "message_images", "message_receipts", "alerts", "summaries")
+        def history():
+            return {table: list(map(tuple,self.store.conn.execute("SELECT * FROM "+table+" ORDER BY rowid"))) for table in tables}
+        before = history()
         preview = await self.preview("leave")
         self.assertEqual(preview["message_count"], 1)
+        self.assertEqual(preview["history_policy"], "retain")
         job = await self.execute(preview)
         self.assertEqual(self.external_calls(), [("set_group_leave", {"group_id": 11, "is_dismiss": False})])
-        self.assertEqual(job["groups"][0]["state"], "cleaned")
-        self.assertEqual(self.store.group_message_count("11"), 0)
-        self.assertEqual(self.store.group_message_count("22"), 1)
-        self.assertEqual([tuple(row) for row in self.store.conn.execute("SELECT * FROM summaries")], before)
-        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM message_images").fetchone()[0], 1)
-        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM message_receipts WHERE group_id='11'").fetchone()[0], 0)
-        self.assertEqual(self.store.conn.execute("SELECT COUNT(*) FROM alerts WHERE group_id='11'").fetchone()[0], 0)
+        self.assertEqual(job["groups"][0]["state"], "departed")
+        self.assertEqual(job["state"], "completed")
+        self.assertEqual(history(), before)
         self.assertNotIn("11", {row[0] for row in self.store.group_rows("100")})
         self.assertIn("11", self.store.departure_cutoffs("100"))
+        self.assertEqual([r["group_id"] for r in self.store.departed_group_choices("100")], ["11"])
+        self.assertEqual(self.store.departed_group_choices("200"), [])
+        self.assertIn("11", {row[0] for row in self.store.group_rows("200")})
+        original_id = self.store.recent_messages(group_id="11")[0]["id"]
+        self.assertNotIn(original_id, [r["message_row"] for r in self.store.pending_images(account="100")])
+        self.assertIn(original_id, [r["message_row"] for r in self.store.pending_images(account="200")])
+
+    async def test_external_leave_rejoin_and_stale_snapshot(self):
+        self.seed_messages()
+        started = time.time()
+        self.store.sync_account_groups("100", {"22"})
+        self.assertEqual({r["group_id"] for r in self.store.departed_group_choices("100")}, {"11","99"})
+        self.assertFalse(self.store.sync_account_groups("100", {"11","22","99"}, observed_at=started))
+        self.assertEqual(self.store.group_message_count("11"), 1)
+        self.store.sync_account_groups("100", {"11","22"})
+        self.assertNotIn("11", {r["group_id"] for r in self.store.departed_group_choices("100")})
+        self.assertIn("11", self.store.departure_cutoffs("100"), "重入后仍应拦截上次退出前的重复事件")
+
+    async def test_confirmed_ack_recovers_local_mark_without_leaving_again(self):
+        self.seed_messages()
+        stamp = time.time()
+        row = {"group_id":"11", "group_name":"同名交流群", "state":"left", "confirmed_at":stamp}
+        job = {"kind":"leave", "account":"100", "id":"ack-saved", "created_at":stamp, "state":"running", "groups":[row]}
+        self.store.save_group_job(job)
+        self.store.recover_group_jobs()
+        self.store.recover_group_jobs()
+        self.assertEqual(self.external_calls(), [])
+        self.assertEqual(self.store.group_job("ack-saved")["groups"][0]["state"], "departed")
+        self.assertEqual(self.store.departure_cutoffs("100")["11"], stamp)
+        self.assertEqual(self.store.group_message_count("11"), 1)
+
+    async def test_owner_change_after_preview_blocks_submission(self):
+        self.seed_messages()
+        preview = await self.preview("leave")
+        self.role = "owner"
+        job = await self.execute(preview)
+        self.assertEqual(self.external_calls(), [])
+        self.assertIn("群主", job["note"])
+        self.assertEqual(self.store.departure_cutoffs("100"), {})
+
+    async def test_incomplete_roster_cannot_archive_groups(self):
+        from msgx.protocol_session import ProtocolSession
+        from unittest.mock import AsyncMock
+        self.seed_messages()
+        self.pipe.call_action = AsyncMock(side_effect=[{"user_id":100}, [{"group_id":11,"group_name":"半份列表"},{}]])
+        with self.assertRaisesRegex(RuntimeError, "无效条目"):
+            await ProtocolSession.refresh_group_names(self.pipe)
+        self.assertEqual(self.store.departure_cutoffs("100"), {})
+        self.assertEqual({r[0] for r in self.store.group_rows("100")},{"11","22","99"})
+
+    async def test_group_list_from_another_login_cannot_archive_current_account(self):
+        self.seed_messages()
+        self.pipe.bot_uin = "100"
+        self.login = "200"
+        with self.assertRaisesRegex(RuntimeError, "目标 QQ 不一致"):
+            await ProtocolSession.refresh_group_names(self.pipe, connection=self.connection)
+        self.assertEqual(self.calls, [("get_login_info", {})])
+        self.assertEqual(self.store.departure_cutoffs("100"), {})
 
     async def test_failed_or_unknown_leave_never_deletes_messages(self):
         self.seed_messages()
@@ -404,36 +466,33 @@ class GroupActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.external_calls(), [])
 
     async def test_local_http_requires_auth_and_second_confirmation(self):
-        app = web.Application()
-        app["cfg"], app["pipe"] = {"onebot": {"access_token": "test-token"}}, self.pipe
-        app.router.add_post("/groups/{operation:preview|confirm|cancel}", _group_operation)
-        app.router.add_get("/groups/status", _group_operation_status)
+        app = build_app({"onebot": {"access_token": "test-token"}}, self.pipe)
         client = TestClient(TestServer(app))
         await client.start_server()
         self.addAsyncCleanup(client.close)
         body = {"kind": "broadcast", "text": "本机模拟", "account": "100", "watch_groups": ["11", "22"]}
-        response = await client.post("/groups/preview", json=body)
+        response = await client.post("/groups/operations/preview", json=body)
         self.assertEqual(response.status, 403)
         headers = {"Authorization": "Bearer test-token"}
-        response = await client.post("/groups/preview", json=body, headers={**headers, "Origin": "https://example.test"})
+        response = await client.post("/groups/operations/preview", json=body, headers={**headers, "Origin": "https://example.test"})
         self.assertEqual(response.status, 403)
-        response = await client.post("/groups/preview", json=body, headers=headers)
+        response = await client.post("/groups/operations/preview", json=body, headers=headers)
         preview = (await response.json())["result"]
         self.assertEqual(self.external_calls(), [])
-        response = await client.post("/groups/confirm", json={"token": preview["token"]}, headers=headers)
+        response = await client.post("/groups/operations/confirm", json={"token": preview["token"]}, headers=headers)
         self.assertEqual(response.status, 409)
-        response = await client.post("/groups/confirm", json={"token": preview["token"], "confirmed": True}, headers=headers)
+        response = await client.post("/groups/operations/confirm", json={"token": preview["token"], "confirmed": True}, headers=headers)
         self.assertEqual(response.status, 409, "没勾选任何群时不得发送")
         self.assertEqual(self.external_calls(), [])
-        response = await client.post("/groups/preview", json=body, headers=headers)
+        response = await client.post("/groups/operations/preview", json=body, headers=headers)
         preview = (await response.json())["result"]
-        response = await client.post("/groups/confirm",
+        response = await client.post("/groups/operations/confirm",
                                      json={"token": preview["token"], "confirmed": True, "groups": ["22"]},
                                      headers=headers)
         self.assertEqual(response.status, 200)
         await self.actions.task
         self.assertEqual([params["group_id"] for _, params in self.external_calls()], [22], "只发勾选的群")
-        response = await client.get("/groups/status", headers=headers)
+        response = await client.get("/groups/operations/status", headers=headers)
         self.assertEqual((await response.json())["result"]["state"], "completed")
 
 

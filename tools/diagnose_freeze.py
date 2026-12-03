@@ -147,9 +147,9 @@ def _find_qq_msg_wal() -> list[Path]:
 
 def _clash_qq_direct() -> str:
     """运行时生效的配置里，QQ.exe 有没有走直连？读不到就明说读不到，不下否定结论。"""
-    checked, missing = [], True
-    for rel in ("clash-verge.yaml", "profiles/rB43mplmKrrR.yaml"):
-        f = CLASH_DIR / rel
+    checked = []
+    for f in (CLASH_DIR / "clash-verge.yaml", *sorted((CLASH_DIR / "profiles").glob("*.yaml"))):
+        rel = f.relative_to(CLASH_DIR).as_posix()
         try:
             if not f.is_file():
                 continue
@@ -158,7 +158,7 @@ def _clash_qq_direct() -> str:
             continue
         checked.append(rel)
         if re.search(r"PROCESS-NAME\s*,\s*QQ\.exe\s*,\s*DIRECT", txt, re.I):
-            return f"✓ 已配置（{rel}）—— QQ 的流量走直连"
+            return f"配置文件 {rel} 有 QQ 直连规则，实际路由以当前运行配置为准"
     if not checked:
         return "? 读不到 Clash 配置，未判定（不据此说「没配」）"
     return f"⚠ 未见 `PROCESS-NAME,QQ.exe,DIRECT`（已查 {', '.join(checked)}）"
@@ -278,7 +278,7 @@ def db_latest_real(db: Path | None = None) -> int | None:
         return None
 
 
-def probe() -> tuple[str, str]:
+def probe(cfg) -> tuple[str, str]:
     """往 /onebot 发一条测试事件。返回 (判定, 说明)。"""
     before = health()
     if before is None:
@@ -291,7 +291,7 @@ def probe() -> tuple[str, str]:
         "message_id": PROBE_MSG_ID,
         "group_id": 0,  # 占位；下面按 watch 列表挑一个真实群
         "user_id": 10001,
-        "self_id": 0,
+        "self_id": cfg.get("napcat", {}).get("account") or 0,
         "time": int(time.time()),
         "raw_message": PROBE_TEXT,
         "message": [{"type": "text", "data": {"text": PROBE_TEXT}}],
@@ -303,10 +303,14 @@ def probe() -> tuple[str, str]:
     if isinstance(wg, list) and wg:
         ev["group_id"] = int(sorted(wg)[0])
     try:
+        headers = {"Content-Type": "application/json"}
+        token = cfg["onebot"].get("access_token")
+        if token:
+            headers["Authorization"] = "Bearer " + token
         req = Request(
             f"{BASE}/onebot",
             data=json.dumps(ev).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         with op.open(req, timeout=8) as r:
@@ -384,17 +388,15 @@ def main() -> int:
     if len(inj_pids) >= 2:
         verdicts.append((
             f"协议端重复启动了 {len(inj_pids)} 份",
-            "多份实例会互相覆盖二维码、抢同一个账号的登录态，谁都收不到消息。"
-            "处置：python tools\\kill_dup_napcat.py --elevate（点一次 UAC），"
-            "然后点**一次**「启动协议端」、扫**一次**码。",
+            "请在消息萃取主页使用「强制重启协议端」，按目标账号恢复连接。",
         ))
     elif len(inj_pids) == 1 and len(qq_pids) > 8:
         verdicts.append((
             f"只有 1 份注入器但 QQ.exe 有 {len(qq_pids)} 个（常见是 4 个）",
-            "可能有上次残留的 QQ 没退干净。处置：kill_dup_napcat.py --elevate 清一次再启动。",
+            "请从主页使用「强制重启协议端」处理当前账号。",
         ))
     elif not inj_pids:
-        verdicts.append(("协议端没在运行", "点「启动协议端(NapCat)」，然后扫码登录。"))
+        verdicts.append(("协议端没在运行", "点主页电源开关启动服务，然后按提示扫码。"))
 
     # ---------- 2. 服务 ----------
     section("② 服务：连接与计数")
@@ -416,14 +418,14 @@ def main() -> int:
                          "协议端没连上来。看它是停在扫码界面，还是 6700 端口/地址填错了。"))
     elif isinstance(n_conn, int) and n_conn > len(h.get("ws_peers") or []):
         verdicts.append((f"有 {n_conn} 条协议端连接（去重后只剩 {len(h['ws_peers'])} 个 IP）",
-                         "连接条数 > IP 数 ⇒ 多份实例在同时连。处置：kill_dup_napcat.py --elevate。"))
+                         "连接条数 > IP 数 ⇒ 多份实例在同时连。处置：在主页使用「强制重启协议端」。"))
 
     # ---------- 3. 队列探针 ----------
     section("③ 队列探针：事件到底有没有进来（决定性）")
     if args.no_probe:
         print("（--no-probe：跳过）")
     else:
-        state, msg = probe()
+        state, msg = probe(cfg)
         print(msg)
         if state == "dead":
             verdicts.append(("事件进了队列但没人消费",

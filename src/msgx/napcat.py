@@ -134,11 +134,6 @@ def start_script(cfg: dict) -> Path | None:
     return _resolve((cfg.get("napcat") or {}).get("start_script"))
 
 
-def restart_script(cfg: dict) -> Path | None:
-    """``napcat.restart_script`` 的绝对路径（一键重置：全退 + 重登）。"""
-    return _resolve((cfg.get("napcat") or {}).get("restart_script"))
-
-
 def log_path(cfg: dict) -> Path:
     nc = cfg.get("napcat") or {}
     p = _resolve(nc.get("log_file") or "data/logs/napcat.log")
@@ -620,55 +615,6 @@ def launch(cfg: dict, visible: bool = False) -> dict:
 
 
 # ---------------------------------------------------------------- 一键重置
-
-def restart(cfg: dict) -> dict:
-    """把「全退再重登」做成一次调用：清场 + 重新拉起，**只弹一次 UAC**。
-
-    为什么不能靠 ``launch()``：它只做「再注入一份 + 再拉起一份 QQ」，**不清场**。
-    卡住的那份会和新的一份并存，两份各自往 ``cache/qrcode.png`` 写二维码互相覆盖，
-    扫哪一次都可能立刻失效。所以「消息冻结」的正确动作是先全退、再重登。
-
-    这里的做法是把整个动作交给 ``tools/重启协议端.bat``，并**由本函数直接提权**启动它 ——
-    这样 bat 内部的 ``net session`` 判定会直接走 ``:reset`` 分支，全程只有**一个**控制台窗口、
-    **一次** UAC。若只是 ``os.startfile`` 那个 bat，会先起一个非提权的窗口、再由它
-    ``Start-Process -Verb RunAs`` 拉起第二个 —— 白白多一层窗口。
-    """
-    script = restart_script(cfg)
-    if script is None:
-        return {"ok": False, "error": "未配置 napcat.restart_script（默认 tools/重启协议端.bat）"}
-    if not script.exists():
-        return {"ok": False, "error": f"重置脚本不存在：{script}"}
-
-    d = resolve_dir(cfg)
-    if d is None:
-        return {"ok": False, "error": "没有配置 NapCat 目录：请在 config.yaml 的 napcat.dir 里填上安装目录"}
-    if not (d / "launcher.bat").exists():
-        return {"ok": False, "error": f"{d} 里没有 launcher.bat —— 目录不对，重置会拉起别的东西"}
-
-    lp = log_path(cfg)
-    _append_log(lp, f"\n[{_stamp()}] ---- 重置协议端（全退 + 重登）----\n  脚本 : {script}\n  目录 : {d}\n")
-    # 目录同时用**两种**方式告诉脚本，因为其中一种很容易被引号坑掉：
-    #   1. 命令行参数（bat 的 %~1）—— cmd 的引号规则很绕，路径里有空格/中文时尤其
-    #   2. 环境变量 NAPCAT_HOME —— 提权后的子进程会继承它，完全不经过引号解析
-    # 任一条通了就够；两条都给，能省掉一类「点了没反应」的悬案。
-    os.environ["NAPCAT_HOME"] = str(d)
-    # 静默模式：窗口隐藏 + 跳过 bat 末尾的 pause（隐藏窗口里没人能按键，不跳过
-    # 就是一个看不见的僵尸进程）。二维码不靠控制台里的 ASCII 画 —— 那个根本没法扫 ——
-    # 而是照旧写 cache\qrcode.png，由界面监听到新码后弹出图片窗口。
-    os.environ["MSGX_RESTART_SILENT"] = "1"
-    params = f'/c ""{script}" "{d}""'
-    rc = _shell_execute_runas("cmd.exe", params, show=0)
-    if rc <= 32:
-        hint = "（很可能是 UAC 授权窗口被取消了）" if rc == 5 else ""
-        return {"ok": False, "error": f"提权启动失败，ShellExecuteW 返回 {rc}{hint}"}
-    _append_log(lp, "  结果 : 已请求提权并启动（无窗口；二维码由界面自动弹出）\n")
-    return {
-        "ok": True,
-        "dir": str(d),
-        "log": str(lp),
-        "note": "已请求强制重启：点一次 UAC 的「是」即可。优先使用已设置账号自动登录；无法恢复时再扫码。",
-    }
-
 
 # ---------------------------------------------------------------- 上游健康
 

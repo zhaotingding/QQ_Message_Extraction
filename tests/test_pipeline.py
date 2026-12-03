@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -44,9 +44,15 @@ async def main() -> None:
             await pipe.start()
             await asyncio.sleep(0)
             check("启动不发起模型探测", pipe.llm._post.await_count == 0)
+            with patch.object(pipe, "request_group_refresh") as refresh:
+                notice = {"post_type": "notice", "notice_type": "group_decrease", "self_id": 100, "group_id": 200}
+                await pipe.handle_event({**notice, "user_id": 300})
+                check("别的成员退群不触发本人群列表同步", not refresh.called)
+                await pipe.handle_event({**notice, "user_id": 100})
+                check("本人退群通知触发成员列表核对", refresh.call_count == 1)
             check("启动只创建统一自动周期摘要任务",
                   {task.get_name() for task in pipe._tasks} ==
-                  {"ingest", "media", "image-analysis", "prune", "billing", "watchdog", "summary-schedule"})
+                  {"ingest", "media", "image-analysis", "prune", "protocol-log", "billing", "watchdog", "summary-schedule"})
             for mid, message in enumerate([
                 [{"type": "at", "data": {"qq": "all"}}, {"type": "text", "data": {"text": "紧急通知"}}],
                 "[CQ:at,qq=all]紧急通知",
@@ -74,11 +80,12 @@ async def main() -> None:
             received = await pipe.handle_event(pending_leave)
             check("退群确认待回应时仍接收消息，失败后不丢消息", received.get("row_id") is not None)
             pipe.media.blocked_groups.clear()
-            pipe.store.clear_departed_group("100", "201")
+            pipe.store.mark_group_departed("100", "201")
             pipe.departed_groups["201"] = time.time()
             replay = await pipe.handle_event(pending_leave)
-            check("已退群清理后的排队旧消息不会重新入库", replay.get("ok") is False and pipe.store.group_message_count("201") == 0)
+            check("退群保留原消息，排队旧事件不重复入库", replay.get("ok") is False and pipe.store.group_message_count("201") == 1)
 
+            kept_messages = pipe.store.conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
             for mid, name, user_id in ((100, "改名的群管家", 2854196310), (101, "Q群管家", 999)):
                 bot_event = event(mid, [{"type": "image", "data": {"url": "https://invalid.test/bot.png"}},
                                         {"type": "text", "data": {"text": "签到广告"}}])
@@ -86,7 +93,7 @@ async def main() -> None:
                 result = await pipe.handle_event(bot_event)
                 check("管家消息接收后直接过滤", "Q群管家" in result.get("reason", ""))
             check("管家不入库、不进入 OCR 队列、不调用模型", pipe.store.conn.execute(
-                "SELECT COUNT(*) FROM messages").fetchone()[0] == 6
+                "SELECT COUNT(*) FROM messages").fetchone()[0] == kept_messages
                 and not pipe.store.pending_images() and pipe.llm._post.await_count == 0)
 
             cfg["filters"].update(skip_face_only=True, skip_image_only=True)
@@ -109,9 +116,9 @@ async def main() -> None:
             end = int(time.time()) + 10
             check("按群实时列表保留过滤标记", sum(row["media_state"] == "filtered"
                   for row in pipe.store.recent_messages(group_id="200")) == 3)  # UI 仍可查看被类型过滤的记录。
-            check("跨群摘要排除过滤记录", len(pipe.store.messages_between_all(0, end)) == 6)
+            check("跨群摘要保留已退出群的历史并排除过滤记录", len(pipe.store.messages_between_all(0, end)) == kept_messages)
             again = await pipe.handle_event(event(12, [cases[2]]))
-            check("重复的过滤消息不会新增一行", again.get("duplicate") is True and len(pipe.store.recent_messages()) == 9)
+            check("重复的过滤消息不会新增一行", again.get("duplicate") is True and len(pipe.store.recent_messages()) == kept_messages + 3)
             await pipe.handle_event(event(20, [cases[2], {"type": "text", "data": {"text": "这是报错截图"}}]))
             check("带文字的图片仍进入处理队列", len(pipe.store.pending_images()) == 3)
             cfg["filters"].update(skip_face_only=False, skip_image_only=False)

@@ -4,18 +4,41 @@ from __future__ import annotations
 from pathlib import Path
 
 from msgx import prefs
-from msgx.message_keywords import compile_rules, keyword_preview, matching_message
-from msgx.ui.common import open_path
+from msgx.message_keywords import compile_rules, detail_marks, keyword_preview, matching_message
+from msgx.runtime_paths import open_path
 
 
 def _saved_rules(ctx):
     return prefs.load(ctx.prefs_file).get("message_keywords") or []
 
 
-def _decorate(rows, rules):
+def _compiled_rules(ctx):
+    try:
+        modified = ctx.prefs_file.stat().st_mtime_ns
+    except FileNotFoundError:
+        modified = None
+    cached = getattr(ctx, "_keyword_cache", None)
+    if cached is None or cached[0] != modified:
+        cached = (modified, compile_rules(_saved_rules(ctx)))
+        ctx._keyword_cache = cached
+    return cached[1]
+
+
+def _decorate(rows, rules, *, keyword_page=False, departed=()):
     for row in rows:
+        if row.get("group_id") in departed:
+            row["departed"] = True
         row["keyword_matches"] = matching_message(rules, row)
         row["plain_text"] = prefs.plain_text(row.get("text") or "")
+        if keyword_page:
+            row.update(keyword_preview(rules, row))
+        elif row["keyword_matches"]:
+            # 首页和同群上下文会逐图展开，各图仅展示自己的命中或共用正文的命中。
+            row["keyword_excerpt"] = keyword_preview(rules, row)["keyword_excerpt"]
+            for image in row.get("images") or []:
+                fields = {**row, **image, "images": []}
+                parts = keyword_preview(rules, fields)["keyword_excerpt"]
+                image["keyword_excerpt"] = parts if any(hit for _, hit in parts) else None
     return rows
 
 
@@ -33,19 +56,31 @@ def _recent(ctx, payload):
     days = int(payload.get("activity_days", 14))
     days = days if days in (7, 14, 30) else 14
     live = ctx.service_running
+    departed = set()
     if view in ("list", "related"):
         # 首屏直接读取本机 WAL，无须等待协议健康、稀疏关联查询或月度统计。
         cfg = ctx.service_cfg if live and ctx.service_cfg else ctx.cfg
         account = str(cfg["napcat"].get("account") or "")
         data = {"items": [], "related": [], "groups": [], "related_account": account, "live": live}
+        cursor = payload.get("before") if view == "list" else None
+        before = (float(cursor["ts"]), int(cursor["id"])) if cursor is not None else None
+        data["next_cursor"] = None
         try:
             with ctx.read_store(cfg) as store:
                 store.conn.execute("BEGIN")  # 消息、逐图信息和选群范围取自同一 WAL 快照。
+                archived = store.departed_group_choices(account)
+                departed = {r["group_id"] for r in archived}
                 if view == "list" or account:
-                    data["items" if view == "list" else "related"] = store.recent_messages(
-                        limit, images_only=images_only, group_id=group, sender_id=sender,
-                        account=account, related_only=view == "related")
-                data["groups"] = store.message_group_choices(account, cfg["watch"].get("groups"))
+                    fetch_limit = limit + 1 if view == "list" else limit
+                    received_by = account if group and (group in departed or payload.get("member_history") is True) else ""
+                    rows = store.recent_messages(
+                        fetch_limit, images_only=images_only, group_id=group, sender_id=sender,
+                        account=account, related_only=view == "related", before=before, received_by=received_by)
+                    if len(rows) > limit:
+                        last = rows[limit - 1]
+                        data["next_cursor"] = {"ts": last["ts"], "id": last["id"]}
+                    data["items" if view == "list" else "related"] = rows[:limit]
+                data["groups"] = store.message_group_choices(account, cfg["watch"].get("groups")) + archived
         except FileNotFoundError:
             pass
     elif live:
@@ -68,13 +103,13 @@ def _recent(ctx, payload):
         except FileNotFoundError:
             pass
     try:
-        rules = compile_rules(_saved_rules(ctx))
+        rules = _compiled_rules(ctx)
     except ValueError as exc:
         # 镜像旧窗口行为：坏规则需要修正，正常消息仍然可读。
         rules = ()
         data["keyword_error"] = str(exc)
-    data["items"] = _decorate(data["items"], rules)
-    data["related"] = _decorate(data["related"], rules)
+    data["items"] = _decorate(data["items"], rules, departed=departed)
+    data["related"] = _decorate(data["related"], rules, departed=departed)
     data["live"] = live
     return data
 
@@ -99,6 +134,9 @@ def _open_image(ctx, payload):
 def handle(ctx, action, payload):
     if action == "messages.recent":
         return _recent(ctx, payload)
+    if action == "messages.detail-marks":
+        rules = _compiled_rules(ctx)
+        return [detail_marks(rules, field) for field in payload["fields"]]
     if action == "messages.rules-read":
         return {"rules": _saved_rules(ctx)}
     if action == "messages.rules-save":
@@ -108,22 +146,23 @@ def handle(ctx, action, payload):
             prefs.update({"message_keywords": labels}, ctx.prefs_file)
         return {"rules": labels}
     if action in ("messages.keywords", "messages.context"):
-        rules = compile_rules(_saved_rules(ctx))
+        rules = _compiled_rules(ctx)
+        departed = set()
         try:
-            with ctx.read_store() as store:
+            cfg = ctx.service_cfg if ctx.service_running and ctx.service_cfg else ctx.cfg
+            account = str(cfg["napcat"].get("account") or "")
+            with ctx.read_store(cfg) as store:
+                store.conn.execute("BEGIN")
+                departed = {r["group_id"] for r in store.departed_group_choices(account)}
                 if action == "messages.context":
-                    cfg = ctx.service_cfg if ctx.service_running else ctx.cfg
-                    account = str(cfg["napcat"].get("account") or "")
                     items = store.messages_around(int(payload["id"]), account)
                 else:
-                    items = store.recent_messages(201, group_id=str(payload.get("group_id", "")), sender_id=str(payload.get("sender_id", "")),
-                                                  keyword_rules=rules, offset=max(0, int(payload.get("offset", 0))))
+                    group = str(payload.get("group_id", ""))
+                    items = store.recent_messages(201, group_id=group, sender_id=str(payload.get("sender_id", "")),
+                        keyword_rules=rules, offset=max(0, int(payload.get("offset", 0))), received_by=account if group in departed else "")
         except FileNotFoundError:
             items = []
-        rows = _decorate(items[:200], rules)
-        if action == "messages.keywords":
-            for row in rows:
-                row.update(keyword_preview(rules, row))
+        rows = _decorate(items[:200], rules, keyword_page=action == "messages.keywords", departed=departed)
         return {"items": rows, "more": len(items) > 200}
     if action == "messages.image-open":
         return _open_image(ctx, payload)

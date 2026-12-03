@@ -35,7 +35,7 @@ export function showFirstRun(app) {
     try {
       const result = await app.call('settings.key.status', args)
       if (request === statusRequest) {
-        keyStatus.textContent = `${args.base_url} · ${result.configured ? '已配置密钥，留空保留' : '未配置密钥，可稍后填写'}`
+        keyStatus.textContent = `${args.base_url} · ${result.configured ? '已配置密钥，指纹 ' + result.fingerprint : '未配置密钥，可稍后填写'}`
       }
     } catch {
       if (request === statusRequest) keyStatus.textContent = `${args.base_url} · 无法读取密钥状态`
@@ -58,6 +58,9 @@ export function showFirstRun(app) {
         await app.call('settings.key.save', { ...credentialArgs(), key: key.value })
         key.value = ''
         void refreshCredential()
+      }
+      if (apply && profile.value !== view.active) {
+        Object.assign(view, await app.call('settings.profile.select', {id: profile.value}))
       }
       if (apply && view.managedProtocol && !view.protocolSkipped && !view.account) await app.call('status.start')
       await app.call('desktop.setup.complete')
@@ -99,7 +102,7 @@ export function showFirstRun(app) {
     }
     theme.value = view.theme
     profile.replaceChildren(...Object.entries(view.profiles).map(([id, details]) =>
-      el('option', { value: id }, `${details.provider} / ${details.model}${id === view.active ? '（当前摘要）' : ''}`)))
+      el('option', { value: id }, [details.account_label, `${details.provider} / ${details.model} [${id}]${id === view.active ? '（当前摘要）' : ''}`].filter(Boolean).join(' · '))))
     profile.value = view.active
     if (!saving) status.textContent = view.protocolSkipped ? '已跳过 QQ 组件。需要接收消息时，可重新运行安装向导并勾选组件。' : view.managedProtocol && !view.account
       ? 'QQ 连接组件已随程序安装。用手机 QQ 扫码即可开始接收；API 密钥可稍后填写。'

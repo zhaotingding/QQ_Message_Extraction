@@ -158,8 +158,11 @@ def main() -> int:
     print(f"\n已备份到：{b}")
     w = sqlite3.connect(str(p))
     try:
-        w.executemany("DELETE FROM groups WHERE id=?", [(r["id"],) for r in doomed])
-        w.commit()
+        with w:
+            keys = [(r["id"],) for r in doomed]
+            if w.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_accounts'").fetchone():
+                w.executemany("DELETE FROM group_accounts WHERE group_id=?", keys)
+            w.executemany("DELETE FROM groups WHERE id=?", keys)
     finally:
         w.close()
     print(f"已删除 {len(doomed)} 个群条目。**消息数据没有任何改动。**")

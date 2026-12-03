@@ -28,3 +28,5 @@ description: 选择或维护 msgx 的隔离测试、Electron 交互验收、旧 
 - 核对单页验收时，从父脚本确认相应子检查实际执行。直接用 Node 打开 `electron_settings_smoke.cjs` 等导出模块不会运行断言。Python 的 `test_usage.py` 则是带退出码的独立断言脚本，按脚本入口执行。2026-11-23 核对。
 
 涉及导入隔离、旧断言或测试迁移时，读取[历史问题与覆盖依据](references/confirmed-workflows.md)对应部分。业务预期仍以当前业务契约为准。
+
+安装与更新专项分别使用 `npm.cmd test --prefix desktop`（更新器、资料选择）、`tests/test_installer_relocation.ps1`、`tests/test_installer_uninstall.ps1`、`tests/test_installer_component_sources.py`（需传本机 makensis 和 x86-unicode 插件目录）。各入口验证独立测试资料或回环组件源。

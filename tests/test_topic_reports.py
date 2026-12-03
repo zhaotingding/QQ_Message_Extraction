@@ -16,7 +16,9 @@ from msgx import api_settings, config, onebot
 from msgx.llm import AmbiguousResponseError, LLM
 from msgx.store import Store
 from msgx.time_rules import BEIJING
-from msgx.topic_reports import TopicReports, apply_changes, candidates
+from msgx.topic_reports import DEFAULT_TOPIC_PROMPT, TOPIC_FORMAT, TopicReports, apply_changes, candidates
+from msgx.summarize import estimate_tokens
+from msgx.topic_layout import export_topic, topic_html
 
 
 def response(ident, text):
@@ -126,6 +128,90 @@ class TopicTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["body"], "第一组测试。第二组测试。\n第三组测试。")
 
+    async def test_custom_terms_rebuild_then_increment_preserves_visual_and_marks_only_delta(self):
+        self.report(4, "Ollama 原机器实测 20 ms。")
+        self.report(2, "vLLM 在相同条件实测 10 ms。")
+        self.report(1, "完全无关的私聊。")
+        name = "端侧延迟"
+        bar = {"kind":"table", "caption":"同设备延迟","headers":["方案","延迟"],
+               "rows":[["甲","20 ms"],["乙","10 ms"]],"bar_column":2}
+        self.llm.reply = json.dumps({"overview":"两种实现完成对照。","changes":[{"id":None,"title":"设备实测","body":"已有结论。","visual":bar}]})
+        self.topics.request(name, confirmed=True, keywords="Ollama，vLLM、ollama")
+        await self.topics.tasks[name]
+        old = self.store.topic_work(name)
+        self.assertEqual(old["keywords"], ["Ollama","vLLM"])
+        self.assertEqual(len(old["sources"]), 2)
+        self.assertNotIn("私聊", json.dumps(self.llm.calls[0][1], ensure_ascii=False))
+        self.assertEqual(self.topics.request(name, confirmed=True)["note"], "没有新的相关日报")
+        self.llm.reply = json.dumps({"overview":"按延迟比较。","changes":[{"id":None,"title":"延迟","body":"重编结论。","visual":bar}]})
+        self.topics.request(name, confirmed=True, rebuild=True)
+        self.assertEqual(self.store.topic_work(name)["sections"],old["sections"])
+        await self.topics.tasks[name]
+        baseline=self.store.topic_work(name)
+        self.assertEqual(baseline["revision"],2)
+        html=topic_html(self.store,baseline,None)
+        self.assertIn('<table>',html)
+        self.assertIn('width:50.00%',html)
+        self.assertNotIn('<span class="revision-new">',html)
+        self.report(3, "Ollama 新进展。")
+        self.llm.reply = response(1,"重编结论。新进展。")
+        self.topics.request(name, confirmed=True)
+        await self.topics.tasks[name]
+        final=self.store.topic_work(name)
+        self.assertEqual(len(self.llm.calls[-1][1]["daily_material"]),1)
+        self.assertEqual(self.llm.calls[-1][1]["previous_sections"][0]["visual"],bar)
+        self.assertEqual(final["revision"],3)
+        page=export_topic(self.store,final,self.store.db_path.parent,None).read_text(encoding="utf8")
+        self.assertIn('重编结论。<span class="revision-new">新进展。</span>',page)
+        self.assertIn('<table>',page)
+        self.assertEqual(self.topics.request(name,confirmed=True)["state"],"ready")
+        self.assertEqual(len(self.llm.calls),3)
+        self.report(1, "Ollama 复测修正一项数值。")
+        revised = {**bar, "rows":[["乙","10 ms"],["甲","18 ms"]]}
+        self.llm.reply = json.dumps({"changes":[{"id":1,"title":"延迟","body":"重编结论。新进展。","visual":revised}]})
+        self.topics.request(name, confirmed=True)
+        await self.topics.tasks[name]
+        record = self.store.topic_work(name)
+        self.assertEqual(record["sections"][0]["visual_marks"]["cells"], [[1,1]])
+        self.assertIn('<span class="revision-new">18 ms</span>',topic_html(self.store,record,None))
+        self.assertNotIn('<span class="revision-new">10 ms</span>',topic_html(self.store,record,None))
+
+    async def test_topic_table_and_picture_are_persisted_and_revised_independently(self):
+        self.report(4, "RAG 的本地测试已完成。")
+        pic = {"kind":"illustration","mode":"process","caption":"读入再验证",
+               "items":[{"icon":"files","label":"加载文档"},{"icon":"test","label":"核对结果"}]}
+        bar = {"kind":"table","caption":"同设备延迟","headers":["方案","延迟"],
+               "rows":[["A","18 ms"],["B","12 ms"]],"bar_column":2}
+        self.llm.reply = json.dumps({"changes":[{"id":None,"title":"本地文档完成复验","body":"两种方案都已通过。",
+                                                "visual":bar,"picture":pic}]})
+        await self.update()
+        original = self.store.topic_work("rag")
+        page = topic_html(self.store, original, None)
+        self.assertIn('class="report-illustration"', page)
+        self.assertIn('class="bar-track"', page)
+        self.assertIn('href="#story-1"', page)
+        self.assertNotIn('<div class="updated-visual"', page)
+        self.report(3, "RAG 的验收方法改为逐项核对。")
+        pic["items"][1]["label"] = "逐项核对"
+        self.llm.reply = json.dumps({"changes":[{"id":1,"title":"本地文档完成复验","body":"两种方案都已通过。","picture":pic}]})
+        await self.update()
+        edited = self.store.topic_work("rag")
+        self.assertEqual(edited["revision"], 2)
+        section = edited["sections"][0]
+        self.assertEqual(section["visual"], original["sections"][0]["visual"])
+        self.assertFalse(section["visual_new"])
+        self.assertTrue(section["picture_new"])
+        self.assertFalse(any(added for _,added in section["parts"]))
+        self.assertIn('<div class="updated-visual"', topic_html(self.store, edited, None))
+        self.assertIn("picture", self.llm.calls[-1][1]["previous_sections"][0])
+        kept = apply_changes(edited["sections"], {"changes":[{"id":1, "title":"复验结束","body":"补记结果。"}]})
+        self.assertEqual(kept[0]["picture"], pic)
+        deltas = {"changes":[{"id":1,"title":"复验结束","body":"补记结果。","picture":None}]}
+        self.assertNotIn("picture", apply_changes(kept,deltas)[0])
+        with self.assertRaises(ValueError):
+            apply_changes(kept, {"changes":[{"id":1,"title":"复验结束","body":"补记结果。",
+                                             "picture":{"kind":"image","caption":"跨期图片","image_id":999}}]})
+
     async def test_authenticated_route_and_multiple_batches(self):
         for i in range(1, 5):
             self.report(i, "RAG 资料 " + "测"*450)
@@ -136,18 +222,44 @@ class TopicTests(unittest.IsolatedAsyncioTestCase):
         client = TestClient(TestServer(app))
         await client.start_server()
         self.addAsyncCleanup(client.close)
-        payload = {"name": "RAG", "confirmed": True}
+        payload = {"name": "自选技术线索", "keywords": ["RAG","召回"], "confirmed": True}
         self.assertEqual((await client.post("/topics/update",json=payload)).status, 403)
         headers = {"Authorization":"Bearer isolated"}
-        with patch("msgx.topic_reports.period_token_limits", return_value=(2000, 1370)):
+        # 预算留给当期格式和一份日报，同时确保 4 份材料不能一次送完。
+        capacity = estimate_tokens(DEFAULT_TOPIC_PROMPT + "\n\n" + TOPIC_FORMAT) + 1050
+        with patch("msgx.topic_reports.period_token_limits", return_value=(2000, capacity)):
             result = await client.post("/topics/update",json=payload,headers=headers)
             self.assertEqual(result.status, 200)
-            task = self.topics.tasks.get("rag")
+            task = self.topics.tasks.get("自选技术线索")
             if task:
                 await task
-        self.assertGreater(len(self.llm.calls), 1, self.store.topic_work("rag")["note"])
+        record = self.store.topic_work("自选技术线索")
+        self.assertGreater(len(self.llm.calls), 1, record["note"])
         self.assertEqual(sum(len(body["daily_material"]) for _,body,_ in self.llm.calls), 4)
-        self.assertEqual(len(self.store.topic_work("rag")["sources"]), 4)
+        self.assertEqual(len(record["sources"]), 4)
+        self.assertEqual(record["keywords"], ["RAG","召回"])
+
+    async def test_invalid_rebuild_keeps_published_scope_and_requires_confirmed_retry(self):
+        self.report(2, "RAG 与向量检索完成了复测。")
+        await self.update()
+        original = self.store.topic_work("rag")
+        self.llm.reply = json.dumps({"changes":[{"id":None,"title":"修订","body":"新结论。",
+                                                 "visual":{"kind":"table","headers":["甲","乙"],"rows":[["缺一列"]]}}]})
+        await self.update(rebuild=True, keywords=["向量检索"])
+        failed = self.store.topic_work("rag")
+        self.assertEqual(failed["state"], "invalid")
+        self.assertEqual(failed["sections"], original["sections"])
+        self.assertEqual((failed["keywords"],failed["revision"]), (["RAG"],1))
+        self.assertEqual(self.store.topic_reports(with_sections=False)[0]["work_keywords"], ["向量检索"])
+        with self.assertRaises(ValueError):
+            self.store.save_topic_keywords("rag","RAG",["别的关键词"],1)
+        self.assertEqual((await self.update())["state"], "confirm_retry")
+        self.assertEqual(len(self.llm.calls),2)
+        self.llm.reply = response(None,"重编已完成。")
+        await self.update(repeat=True)
+        finished = self.store.topic_work("rag")
+        self.assertEqual((finished["revision"],finished["keywords"],finished["state"]),(2,["向量检索"],"ready"))
+        self.assertTrue(finished["baseline"])
 
     async def test_official_retrieval_reuses_request_and_accounts_once(self):
         class Stub(LLM):

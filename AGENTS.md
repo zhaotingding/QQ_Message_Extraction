@@ -9,13 +9,19 @@
 - 版本唯一来源为 `src/msgx/__init__.py`；中文本地提交，远程 push 需要单独授权。
 - 测试使用隔离目录、数据库、端口和模拟凭据；真实聊天、QQ 登录及付费请求不作为默认测试输入。
 
+## 验证与复核交接
+
+- Python 全量回归使用 `conda run -n msgx --no-capture-output python -s tests/run_all.py`。
+- 产品窗口使用 `conda run -n msgx --no-capture-output node tests/electron_smoke.cjs`，更新与资料选择使用 `npm.cmd test --prefix desktop`。安装专项见下方 Windows 项目技能。
+- 交回复核时提供提交范围与基线、改动摘要、实际验证入口与结果、尚需人工验证的边界；复核方检查实际差异，负责人决定是否合并。
+
 ## 项目技能索引
 
 按当前任务选读匹配技能及必要参考资料；索引不要求每轮全部读取。
 
 | 触发任务 | Skill |
 | --- | --- |
-| 群发二次确认、发送间隔与停止、逐群结果、退群清理 | [msgx-group-operations](.agents/skills/msgx-group-operations/SKILL.md) |
+| 群发二次确认、发送间隔与停止、逐群结果、退群与历史留存 | [msgx-group-operations](.agents/skills/msgx-group-operations/SKILL.md) |
 | 测试隔离、Electron／旧 Tk 验收、精简或迁移测试用例 | [msgx-maintenance](.agents/skills/msgx-maintenance/SKILL.md) |
 | 设置子页独立保存、YAML 覆盖、API 档案与凭据 | [msgx-config-credentials](.agents/skills/msgx-config-credentials/SKILL.md) |
 | 图片本地初筛、独立图片 API、自动分析限额及语义入库 | [msgx-image-analysis](.agents/skills/msgx-image-analysis/SKILL.md) |
