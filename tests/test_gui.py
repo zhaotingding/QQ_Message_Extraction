@@ -219,6 +219,11 @@ with patch.object(app, "refresh_report_history") as _refresh_reports:
           and "月报 10-01 00:00" in app.v_summary_next.get())
     check("新自动报告只刷新列表不切换阅读页", _refresh_reports.call_count == 1
           and app.nb.select() == _before_schedule_tab)
+    app._apply_summary_schedule({"summary_schedule":{"state":"running","kind":"weekly","awaiting_response":True,
+                                "message":"后台请求已受理，正在查询原响应"},
+                                "summary_progress":{"state":"running","message":"正在一次提交全部消息"}})
+    check("已受理的摘要只显示取回进度", "查询原响应" in app.v_summary_schedule.get()
+          and "提交全部消息" not in app.v_summary_schedule.get())
     app._apply_health({"latest_reports": _schedule_reports, "summary_schedule": {
         "state": "failed", "kind": "monthly", "message": "缺少来源日报，请查看日志"}})
     check("相同报告不重复刷新且失败原因可见", _refresh_reports.call_count == 1

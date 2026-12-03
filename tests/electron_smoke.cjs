@@ -217,6 +217,12 @@ async function run() {
     assert.equal(new Set(queue.dates).size, 2, '两份日报的日期都应在首页可见')
     assert.ok(queue.dates.every(day => /^\d{4}-\d{2}-\d{2} — \d{4}-\d{2}-\d{2}$/.test(day)))
     assert.equal(queue.buttons, 0, '已确认任务不用重复点击')
+    const polling = await evaluate(`(() => {
+      const row = document.querySelector('.summary-poll')
+      return row && [row.textContent, row.querySelectorAll('button,.summary-failure-light').length]
+    })()`)
+    assert.match(polling[0], /已受理，等待取回.*服务端仍在生成.*预计下次查询/)
+    assert.equal(polling[1], 0, '已受理的查询等待不提供重新生成按钮')
     assert.match(await evaluate("document.querySelector('.summary-retry small').textContent"), /^\d{4}-\d{2}-\d{2} — \d{4}-\d{2}-\d{2}$/)
     assert.equal(await evaluate("document.querySelector('.status-summary').textContent.includes('隔离请求失败示例')"), false)
     const missingRow = "[...document.querySelectorAll('.summary-retry')].find(r=>r.textContent.includes('服务端找不到原响应'))"
@@ -244,6 +250,7 @@ async function run() {
       const log = document.querySelector('.status-console .log')
       const has = (tone, text) => [...log.querySelectorAll('[data-tone=' + tone + ']')].some(s => s.textContent.includes(text))
       return has('pending', 'HTTP 200') && has('success', 'API 请求成功') &&
+        has('pending', 'BackgroundResponsePending') && has('pending', '后台结果待取回') &&
         has('failure', 'LLM 请求最终失败') && log.textContent.includes('正文中含有') &&
         ![...log.querySelectorAll('[data-tone]')].some(s => s.textContent.includes('正文中含有'))
     })()`), '日志蓝绿红状态与正文边界不正确')

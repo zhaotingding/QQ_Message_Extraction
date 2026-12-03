@@ -4,6 +4,7 @@ import copy
 import json
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import asynccontextmanager
 from datetime import date
@@ -267,6 +268,57 @@ class BackgroundSummaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ledger), 1)
         self.assertAlmostEqual(ledger[0]["cost_cny"], (80*.1+20*.01+10*.5)/1_000_000*7*.5)
         self.assertEqual(ledger[0]["request_id"], "req_original")
+
+    async def test_first_poll_window_is_waiting_for_the_accepted_request(self):
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.store, pipe.llm, pipe.cfg = self.store, self.llm, self.cfg
+        pipe._stop = asyncio.Event()
+        pipe.summarizer = Summarizer(self.cfg, self.store, self.llm)
+        pipe._init_summary_scheduler()
+        args = ("daily", date(2026,10,8), date(2026,10,9))
+        accepted = await self.llm._read_response(response("in_progress"))
+        self.llm._post = AsyncMock(return_value=accepted)
+        with patch("msgx.llm.time", wraps=time) as clock, self.assertLogs("msgx.summary_scheduler", level="INFO") as logs:
+            clock.monotonic.side_effect = [0, 901]
+            self.assertFalse(await pipe._ensure_summary_period(*args, 100, {}))
+        self.assertTrue(all(entry.levelname == "INFO" for entry in logs.records), logs.output)
+        self.assertIn("下次查询", "".join(logs.output))
+        self.assertNotIn("失败", "".join(logs.output))
+        status = pipe.summary_schedule_status()
+        self.assertTrue(status["awaiting_response"])
+        self.assertIn("预计下次查询", status["message"])
+        row = next(job for job in status["failures"] if job["start_date"] == self.key[1])
+        self.assertEqual((row["state"],row["recovery_action"],row["attempts"]), ("retry","retrieve",1))
+        self.assertEqual(self.store.api_usage_details()["items"], [])
+        self.fail_get = False
+        with patch("msgx.config.api_key", return_value="synthetic-key"):
+            self.assertTrue(await pipe._ensure_summary_period(*args, row["next_attempt_at"]+1, {}))
+        self.assertEqual(self.llm._post.await_count, 1)
+        self.assertEqual(len(self.gets), 1)
+        self.assertEqual(len(self.store.api_usage_details()["items"]), 1)
+
+    async def test_interrupted_lookup_reports_transport_and_keeps_the_same_response(self):
+        pipe = Pipeline.__new__(Pipeline)
+        pipe.store, pipe.llm, pipe.cfg = self.store, self.llm, self.cfg
+        pipe._stop = asyncio.Event()
+        pipe.summarizer = Summarizer(self.cfg, self.store, self.llm)
+        pipe._init_summary_scheduler()
+        args = ("daily", date(2026,10,8), date(2026,10,9))
+        # 假接口接受 POST 后，GET 在正文到达前断开；连接异常的原文不能进日志。
+        with patch("msgx.llm.asyncio.sleep", new=AsyncMock()), self.assertLogs("msgx.summary_scheduler", level="INFO") as logs:
+            self.assertFalse(await pipe._ensure_summary_period(*args, 100, {}))
+        self.assertIn("ClientPayloadError", "".join(logs.output))
+        self.assertIn("下次查询同一响应", "".join(logs.output))
+        self.assertNotIn("模拟正文断线", "".join(logs.output))
+        self.assertNotIn("自动日报失败", "".join(logs.output))
+        self.assertEqual((len(self.posts), len(self.gets)), (1,1))
+        self.store.claim_summary_job(*self.key, 200, resume=True)
+        pipe._set_summary_schedule("running", "正在取回", *args)
+        active = pipe.summary_schedule_status()
+        self.assertTrue(active["awaiting_response"])
+        self.assertIn("正在查询原响应", active["message"])
+        self.assertFalse(active["failures"])
+        self.assertEqual(self.store.api_usage_details()["items"], [])
 
     async def test_scheduler_retrieval_does_not_consume_generation_attempt(self):
         with patch("msgx.llm.asyncio.sleep", new=AsyncMock()):

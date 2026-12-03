@@ -213,8 +213,9 @@ class SummaryStore:
     def summary_jobs_in_state(self, *states: str) -> list[dict]:
         marks = ",".join("?" for _ in states)
         return [dict(row) for row in self.conn.execute(
-            "SELECT j.*,CASE WHEN j.state='blocked' AND r.response_id<>'' AND r.result='' THEN"
-            " CASE WHEN r.lookup_missing=1 AND r.accounted=0 THEN 'missing' ELSE 'retrieve' END ELSE 'retry' END AS recovery_action"
+            "SELECT j.*,CASE WHEN j.state IN ('pending','running','retry','blocked') AND r.response_id<>'' AND r.result='' THEN"
+            " CASE WHEN j.state='blocked' AND r.lookup_missing=1 AND r.accounted=0 THEN 'missing' ELSE 'retrieve' END"
+            " ELSE 'retry' END AS recovery_action"
             " FROM summary_jobs j LEFT JOIN summary_requests r USING(kind,start_date,end_date)"
             f" WHERE j.state IN ({marks}) ORDER BY j.updated_at DESC", states)]
 

@@ -5,7 +5,8 @@ import logging
 import time
 from datetime import date, datetime, time as datetime_time, timedelta
 from . import security
-from .llm import APIRequestRejected, BudgetExceeded, IncompleteResponse, RetryableRequestError, BackgroundResponsePending, BackgroundResponseNotFound
+from .llm import (APIRequestRejected, BackgroundQueryUnavailable, BackgroundResponseNotFound,
+                  BackgroundResponsePending, BudgetExceeded, IncompleteResponse, RetryableRequestError)
 from .summarize import MissingSummary, period_parts, summary_chars
 
 from .time_rules import BEIJING as SHANGHAI
@@ -203,7 +204,13 @@ class SummaryScheduler:
             self._set_summary_schedule(state, detail, kind, start, end)
             if state == "pending":
                 log.info("%s %s 至 %s 等待生成：%s", PERIOD_NAMES[kind], start, end, detail)
-            elif isinstance(cause, BackgroundResponseNotFound) or (resuming and isinstance(cause, (BackgroundResponsePending, APIRequestRejected))):
+            elif isinstance(cause, BackgroundResponsePending):
+                # 无论本轮先提交还是只查询，已有 ID 的等待都不会再发起一次生成。
+                when = datetime.fromtimestamp(retry_at, SHANGHAI).strftime("%H:%M:%S")
+                level = logging.WARNING if isinstance(cause, BackgroundQueryUnavailable) else logging.INFO
+                log.log(level, "后台结果待取回 · %s %s 至 %s：%s。预计下次查询同一响应 %s（北京时间）",
+                        PERIOD_NAMES[kind], start, end, detail, when)
+            elif isinstance(cause, BackgroundResponseNotFound) or (resuming and isinstance(cause, APIRequestRejected)):
                 log.warning("自动%s取回失败：%s 至 %s，状态 %s（%s）", PERIOD_NAMES[kind], start, end, state, detail)
             else:
                 log.warning("自动%s失败：%s 至 %s，第 %d 次，状态 %s（%s）",
@@ -336,12 +343,23 @@ class SummaryScheduler:
         next_dates = {"daily": tomorrow, "weekly": monday, "monthly": _next_month(now.date())}
         next_runs = {kind: datetime.combine(day, datetime_time.min, SHANGHAI).isoformat()
                      for kind, day in next_dates.items()}
-        jobs = self.store.summary_jobs_in_state("pending", "retry", "waiting", "blocked")
-        # 单列最近十份排队任务，避免它们被早先待确认的失败记录挤出主页。
-        queued = [job for job in jobs if job["state"] == "pending"]
-        failures = [job for job in jobs if job["state"] != "pending"]
-        failures = sorted(failures, key=lambda job: job["state"] != "blocked")[:10] + queued[:10]
-        return {**self.summary_schedule, "next_runs": next_runs, "failures": failures}
+        jobs = self.store.summary_jobs_in_state("running", "pending", "retry", "waiting", "blocked")
+        schedule = dict(self.summary_schedule)
+        current = next((job for job in jobs if job["recovery_action"] == "retrieve"
+                        and job["state"] in ("running", "retry", "pending")
+                        and all(job[k] == schedule.get(k) for k in ("state", "kind", "start_date", "end_date"))), None)
+        if current and current["state"] == "running":
+            schedule["message"] = "后台请求已受理，正在查询原响应"
+        elif current and current["state"] == "retry":
+            when = datetime.fromtimestamp(current["next_attempt_at"], SHANGHAI).strftime("%H:%M:%S")
+            schedule["message"] = f"{current['error']}。预计下次查询 {when}（北京时间）"
+        # 已受理、等候再查的任务单列，较早的失败记录不会将它挤出主页。
+        queued = [job for job in jobs if job["state"] == "pending" and job["recovery_action"] != "retrieve"]
+        checking = [job for job in jobs if job["state"] in ("pending", "retry") and job["recovery_action"] == "retrieve"]
+        failures = [job for job in jobs if job["state"] in ("blocked", "waiting")
+                    or (job["state"] == "retry" and job["recovery_action"] != "retrieve")]
+        failures = sorted(failures, key=lambda job: job["state"] != "blocked")[:10] + checking[:10] + queued[:10]
+        return {**schedule, "awaiting_response": current is not None, "next_runs": next_runs, "failures": failures}
 
 
     def latest_reports(self) -> dict:

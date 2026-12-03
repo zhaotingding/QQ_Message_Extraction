@@ -273,10 +273,12 @@ class StatusPage:
                   "running": "正在生成", "failed": "任务失败", "done": "已完成", "empty": "无内容",
                   "blocked": "已停止重试，请检查", "retry": "等待重试", "disabled": "未启用", "unknown": "状态未知"}
         state = schedule.get("state", "unknown")
+        if schedule.get("awaiting_response"):
+            labels.update(running="后台已受理，正在查询结果", retry="等待查询原结果", pending="等待查询原结果")
         title = {"daily": "日报", "weekly": "周报", "monthly": "月报"}.get(schedule.get("kind"), "自动摘要")
         message = security.redact(str(schedule.get("message") or "服务尚未提供调度状态"))
         progress = data.get("summary_progress") or {}
-        if state == "running" and progress.get("state") == "running" and progress.get("message"):
+        if state == "running" and not schedule.get("awaiting_response") and progress.get("state") == "running" and progress.get("message"):
             message += "；" + security.redact(str(progress["message"]))
         period = f" {schedule['start_date']} — {schedule['end_date']}" if schedule.get("start_date") and schedule.get("end_date") else ""
         self.v_summary_schedule.set(f"{title}{period}：{labels.get(state, state)} · {message}")

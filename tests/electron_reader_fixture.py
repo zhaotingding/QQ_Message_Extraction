@@ -37,6 +37,12 @@ def seed(root: Path) -> dict:
             if verified:
                 store.mark_response_missing(key, ident)
             store.save_summary_job(*key, "blocked", now=now-1, error="HTTP 404：API 请求未成功")
+        poll_day = today - timedelta(days=74)
+        poll_key = ("daily", poll_day.isoformat(), (poll_day + timedelta(days=1)).isoformat())
+        store.start_summary_request(poll_key, {"signature":"isolated-poll"}, now-300)
+        store.update_summary_request(poll_key, response_id="resp_offline_wait")
+        store.save_summary_job(*poll_key, "retry", now=now, attempts=1, next_attempt_at=now+3600,
+                               error="服务端仍在生成")
         for offset in (65, 66):
             start = today - timedelta(days=offset)
             store.save_summary_job("daily", start.isoformat(), (start + timedelta(days=1)).isoformat(),
@@ -128,7 +134,9 @@ def seed(root: Path) -> dict:
         "2026-11-14 05:00:01 INFO    msgx.llm     API 响应头已收到：HTTP 200；正在接收结果\n"
         "2026-11-14 05:00:02 INFO    msgx.llm     API 请求成功 · 摘要总结 · 验收记录\n"
         "2026-11-14 05:00:03 INFO    msgx.llm     API 内容摘要 · 正文中含有“请求失败”的字样\n"
-        "2026-11-14 05:00:04 WARNING msgx.llm     LLM 请求最终失败（模拟）\n",
+        "2026-11-14 05:00:04 WARNING msgx.llm     LLM 请求最终失败（模拟）\n"
+        "2026-11-14 05:00:05 WARNING msgx.summary_scheduler 自动日报失败：2026-11-11 至 2026-11-12，第 1 次，状态 retry（BackgroundResponsePending）\n"
+        "2026-11-14 05:00:06 WARNING msgx.summary_scheduler 后台结果待取回 · 日报 2026-11-11 至 2026-11-12：本次后台结果查询连接中断。预计下次查询同一响应 05:01:06（北京时间）\n",
         encoding="utf-8")
     save_review(db, weekly_id, content_hash(weekly_text), read_state="deep")
     return {"id": report_id, "db": str(db)}

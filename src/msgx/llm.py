@@ -50,6 +50,10 @@ class BackgroundResponsePending(RuntimeError):
     """已有后台响应 ID；下次只取回同一响应，不重新生成。"""
 
 
+class BackgroundQueryUnavailable(BackgroundResponsePending):
+    """本次 GET 暂时未取得远端状态，已有的响应仍可继续查询。"""
+
+
 def _safe_request_id(value) -> str:
     value = security.redact(value) if isinstance(value, str) else ""
     return value if re.fullmatch(r"[A-Za-z0-9_.-]{1,160}", value) else ""
@@ -791,7 +795,12 @@ class LLM:
                 self.store.update_summary_request(key, result=data)
                 return data
             if time.monotonic() - started >= 900:
-                raise BackgroundResponsePending("后台摘要仍在生成，稍后继续取回同一响应；不会重新提交消息")
+                status = (data or {}).get("response_status")
+                if status == "queued":
+                    raise BackgroundResponsePending("服务端已受理，仍在排队")
+                if status == "in_progress":
+                    raise BackgroundResponsePending("服务端仍在生成")
+                raise BackgroundResponsePending("后台请求已受理，等待取回结果")
             if data:
                 await asyncio.sleep(5)
             try:
@@ -812,7 +821,7 @@ class LLM:
                 if response.status == 401:
                     raise self._authentication_failure(await response.text(), response.headers, used_key)
                 if response.status in RETRY_STATUS:
-                    raise BackgroundResponsePending(f"后台结果查询暂不可用（HTTP {response.status}），稍后继续取回同一响应")
+                    raise BackgroundQueryUnavailable(f"后台结果查询暂不可用（HTTP {response.status}）")
                 body = await response.text()
                 if response.status == 404:
                     error = _error_object(body)
@@ -821,9 +830,12 @@ class LLM:
                     if error.get("code") == "response_not_found" or re.match(missing, str(error.get("message", "")).strip()):
                         raise BackgroundResponseNotFound(_http_error(404, body, response.headers, "当前档案找不到原后台响应"))
                 raise APIRequestRejected(_http_error(response.status, body, response.headers))
-        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, asyncio.TimeoutError,
-                ValueError, UnicodeError):
-            raise BackgroundResponsePending("后台结果查询连接中断，稍后继续取回同一响应；不会重新提交消息") from None
+        except asyncio.TimeoutError as exc:
+            raise BackgroundQueryUnavailable(f"本次后台结果查询超时（{type(exc).__name__}）") from None
+        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError) as exc:
+            raise BackgroundQueryUnavailable(f"本次后台结果查询连接中断（{type(exc).__name__}）") from None
+        except ValueError as exc:
+            raise BackgroundQueryUnavailable(f"本次后台响应未能解析（{type(exc).__name__}）") from None
 
     def _responses_payload(self, payload: dict) -> dict:
         inputs = []
