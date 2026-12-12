@@ -258,7 +258,8 @@ async def cmd_prune(cfg: dict) -> None:
     pipe = Pipeline(cfg)
     try:
         r = pipe.store.prune(
-            int(cfg["retention"]["keep_days_raw"]), int(cfg["retention"]["keep_days_media"])
+            cfg["retention"]["keep_days_raw"], cfg["retention"]["keep_days_media"],
+            media_dir=pipe.media.media_dir,
         )
         print(f"清理完成: {r}")
     finally:

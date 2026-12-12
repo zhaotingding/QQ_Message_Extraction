@@ -237,10 +237,10 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
             try:
                 await asyncio.sleep(6 * 3600)
                 count, paths = self.store.prune_records(
-                    int(self.cfg["retention"]["keep_days_raw"]),
-                    int(self.cfg["retention"]["keep_days_media"]),
+                    self.cfg["retention"]["keep_days_raw"],
+                    self.cfg["retention"]["keep_days_media"],
                 )
-                removed = await asyncio.to_thread(self.store.remove_expired_files, paths)
+                removed = await asyncio.to_thread(self.store.remove_expired_files, paths, self.media.media_dir)
                 log.info("清理完成: %s", {"messages_deleted": count, "media_files_deleted": removed})
             except asyncio.CancelledError:
                 raise

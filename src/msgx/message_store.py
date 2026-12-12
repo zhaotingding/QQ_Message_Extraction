@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -677,14 +678,19 @@ class MessageStore:
             )
         return list(self.conn.execute("SELECT * FROM alerts ORDER BY created_at DESC LIMIT ?", (limit,)))
 
-    def prune(self, keep_days_raw: int, keep_days_media: int) -> dict:
+    def prune(self, keep_days_raw: int, keep_days_media: int, *, media_dir: Path | None = None) -> dict:
         count, paths = self.prune_records(keep_days_raw, keep_days_media)
-        return {"messages_deleted": count, "media_files_deleted": self.remove_expired_files(paths)}
+        # 服务和命令行传入实际媒体目录，单独使用 Store 时限定在库所在目录内。
+        removed = self.remove_expired_files(paths, media_dir or self.db_path.parent)
+        return {"messages_deleted": count, "media_files_deleted": removed}
 
     def prune_records(self, keep_days_raw: int, keep_days_media: int):
+        # 先校验两个期限再写库，避免负数或被 int() 截为零的小数误清整库。
+        if any(not str(days).strip().isdecimal() for days in (keep_days_raw, keep_days_media)):
+            raise ValueError("消息和图片的保留天数必须是非负整数")
         now = int(time.time())
-        raw_cut = now - keep_days_raw * 86400
-        media_cut = now - keep_days_media * 86400
+        raw_cut = now - int(keep_days_raw) * 86400
+        media_cut = now - int(keep_days_media) * 86400
         with self.conn:
             paths = {r[0] for r in self.conn.execute(
                 "SELECT media_path FROM messages WHERE media_path<>'' AND ts<?", (max(raw_cut, media_cut),))}
@@ -692,23 +698,42 @@ class MessageStore:
                 "SELECT i.media_path FROM message_images i JOIN messages m ON m.id=i.message_row"
                 " WHERE i.media_path<>'' AND m.ts<?", (max(raw_cut, media_cut),)))
             c1 = self.conn.execute("DELETE FROM messages WHERE ts < ? AND media_state<>'pending'", (raw_cut,))
+            # 按父行索引清掉本次及旧版遗留的孤立接收记录，保留仍有正文的全部接收账号。
+            self.conn.execute("DELETE FROM message_receipts INDEXED BY idx_receipt_message"
+                              " WHERE message_row NOT IN (SELECT id FROM messages)")
             self.conn.execute("DELETE FROM message_images WHERE NOT EXISTS"
                               " (SELECT 1 FROM messages WHERE messages.id=message_images.message_row)")
-            self.conn.execute("UPDATE messages SET media_path='' WHERE ts<?", (media_cut,))
-            self.conn.execute("UPDATE message_images SET media_path='' WHERE message_row IN"
+            self.conn.execute("UPDATE messages SET media_path='' WHERE media_path<>'' AND ts<?", (media_cut,))
+            self.conn.execute("UPDATE message_images SET media_path='' WHERE media_path<>'' AND message_row IN"
                               " (SELECT id FROM messages WHERE ts<?)", (media_cut,))
+            if not paths:
+                return c1.rowcount, set()
             retained = {r[0] for r in self.conn.execute("SELECT media_path FROM messages WHERE media_path<>''")}
             retained.update(r[0] for r in self.conn.execute(
                 "SELECT media_path FROM message_images WHERE media_path<>''"))
-        return c1.rowcount, paths - retained
+
+        # Windows 上盘符大小写、分隔符和「.」写法不同也可能引用同一张图。
+        def path_key(value):
+            return os.path.normcase(os.path.normpath(value))
+
+        retained_keys = {path_key(path) for path in retained}
+        return c1.rowcount, {path for path in paths if path_key(path) not in retained_keys}
 
     @staticmethod
-    def remove_expired_files(paths):
+    def remove_expired_files(paths, media_dir: Path):
+        # 数据库副本可能带着原资料根的绝对路径。先检查路径归属，再排除指向目录外的链接。
+        root = Path(media_dir).absolute()
+        resolved_root = root.resolve()
         removed = 0
         for path in paths:
             try:
-                Path(path).unlink(missing_ok=True)
+                candidate = Path(path)
+                if not candidate.is_relative_to(root) or not candidate.resolve().is_relative_to(resolved_root):
+                    continue
+                candidate.unlink()
                 removed += 1
+            except FileNotFoundError:
+                continue
             except OSError as exc:
                 logging.getLogger(__name__).warning("清理过期媒体失败 %s：%s", path, exc)
         return removed

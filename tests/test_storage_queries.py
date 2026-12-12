@@ -1,4 +1,6 @@
 """存储重构契约：隔离库中验证查询成本、页面结果及一次性旧库回填。"""
+import asyncio
+import copy
 import sqlite3
 from contextlib import closing
 import sys
@@ -8,6 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from msgx.config import DEFAULTS
+from msgx.main import cmd_prune
 from msgx.models import Msg
 from msgx.store import Store
 
@@ -60,6 +64,72 @@ class StorageQueriesTests(unittest.TestCase):
         self.assertEqual(rows[0]["images"], [])
         self.assertEqual([image["image_url"] for image in rows[1]["images"]], ["one", "two"])
         self.assertEqual([image["image_index"] for image in rows[1]["images"]], [0, 1])
+
+    def test_pruning_a_copied_database_cannot_delete_the_original_media(self):
+        original = self.path.parent / "original" / "image.png"
+        media_dir = self.path.parent / "copy" / "media"
+        local = media_dir / "image.png"
+        for path in (original, local):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"fixture")
+        # 拷贝的数据库保留旧图的绝对路径，新图则已经写入当前媒体目录。
+        store = self.open_store()
+        parent = store.insert_message(Msg(group_id="g", msg_id="old", ts=1, image_urls=["a", "b"]))
+        images = store.recent_messages()[0]["images"]
+        for image, path in zip(images, (original, local)):
+            store.set_image_result(image["id"], media_state="done", media_path=str(path))
+        cfg = copy.deepcopy(DEFAULTS)
+        cfg["app"].update(db_path=str(self.path), media_dir=str(media_dir), report_dir=str(self.path.parent / "reports"))
+        with patch("msgx.pipeline.api_key", return_value=""):
+            asyncio.run(cmd_prune(cfg))
+        self.assertIsNone(store.get_message(parent))
+        self.assertFalse(local.exists())
+        self.assertTrue(original.exists(), "清理副本误删了原资料目录的图片")
+
+    def test_prune_releases_expired_receipts_but_keeps_pending_and_shared_messages(self):
+        store = self.open_store()
+        old = Msg(group_id="g", msg_id="42", ts=1, text="已过期")
+        recent = Msg(group_id="g", msg_id="43", ts=2_000_000, text="仍在保留期")
+        for account in ("100", "200"):
+            store.insert_message(old, bot_uin=account)
+            store.insert_message(recent, bot_uin=account)
+        store.insert_message(Msg(group_id="g", msg_id="44", ts=1, image_urls=["pending"]), bot_uin="100")
+        # 旧版清理留下的孤立记录也要处理。
+        with store.conn:
+            store.conn.execute("INSERT INTO message_receipts VALUES('100','g','orphan',999)")
+        with patch("msgx.message_store.time.time", return_value=2_000_001):
+            count, _ = store.prune_records(7, 7)
+        self.assertEqual(count, 1)
+        self.assertFalse(store.has_receipt("100", "g", "orphan"))
+        for account in ("100", "200"):
+            self.assertFalse(store.has_receipt(account, "g", "42"))
+            self.assertTrue(store.has_receipt(account, "g", "43"))
+        self.assertTrue(store.has_receipt("100", "g", "44"))
+        new = Msg(group_id="g", msg_id="42", ts=2_000_002, text="后来复用同一消息号")
+        self.assertIsNotNone(store.insert_message(new, bot_uin="100"))
+        self.assertIsNone(store.insert_message(new, bot_uin="100"))
+
+    def test_media_reference_survives_different_spellings_of_the_same_path(self):
+        store = self.open_store()
+        shared = self.path.parent / "shared.png"
+        shared.write_bytes(b"fixture")
+        old = store.insert_message(Msg(group_id="g", msg_id="old", ts=1))
+        current = store.insert_message(Msg(group_id="g", msg_id="new", ts=2_000_000))
+        store.set_media_result(old, media_path=str(shared))
+        store.set_media_result(current, media_path=f"{shared.parent.as_posix()}/./shared.png")
+        with patch("msgx.message_store.time.time", return_value=2_000_001):
+            result = store.prune(7, 7, media_dir=shared.parent)
+        self.assertTrue(shared.exists())
+        self.assertEqual(result, {"messages_deleted": 1, "media_files_deleted": 0})
+
+    def test_invalid_retention_cannot_expire_every_message(self):
+        store = self.open_store()
+        row = store.insert_message(Msg(group_id="g", msg_id="1", ts=1, text="保留"))
+        for raw, media in ((-1, 30), (90, -1), (False, 30), (90, 0.5)):
+            with self.subTest(raw=raw, media=media):
+                with self.assertRaisesRegex(ValueError, "保留天数"):
+                    store.prune_records(raw, media)
+                self.assertIsNotNone(store.get_message(row))
 
     def test_704_partial_old_records_are_backfilled_once_without_losing_results(self):
         store = Store(self.path)
