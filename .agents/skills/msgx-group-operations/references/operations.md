@@ -15,4 +15,6 @@
 隔离验证使用 `tests/test_group_actions.py` 核对状态机、临时 SQLite 和本机 HTTP。运行 `node tests/electron_smoke.cjs --groups-only` 可验证活跃榜点击、即时退群预览、保留历史以及模拟手机退群和重新入群。`tests/test_realtime_gui.py` 覆盖旧 Tk 确认窗口、取消与历史定位。原始 1.0.3 运行结果保存在本地 `data/diagnostics/v1.0.3/`。
 这些检查不代表真实QQ发送、生产数据清理或Skill原生调用已验证。2026-11-03独立只读审查发现并复核修复了取消核对竞态、YAML缺字段沿用旧范围、异步受理误报失败、退群待响应时丢消息、服务切换后控件不恢复五项问题；实际回归结果另见验收记录。
 
+2026-12-12 在 2.0.1 用 [双连接回归](../../../../tests/test_connection.py) 复现并验证同编号回执按连接区分，原连接断开后结束等待。用 [模拟群操作](../../../../tests/test_group_actions.py) 覆盖预览后和首群发送后出现第二条连接、退群角色查询期间名单变化。测试只用临时库和本机协议替身。
+
 协议主来源：[NapCat 官方接口](https://napneko.github.io/onebot/api)。退群固定 `is_dismiss=false`，群主须自行先转让，不能将退群扩展为解散。

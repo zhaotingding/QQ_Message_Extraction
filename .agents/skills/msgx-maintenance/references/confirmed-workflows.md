@@ -11,6 +11,12 @@
 - 证据：`tests/test_gui.py`、`test_gui_feedback.py`、`test_service.py`。
 - 级别：2026-10-15 实际 Tk 和本机隔离服务验证；记录在 `data/diagnostics/v0.9.9/ui/`、`service-final-review.log`。未操作生产 QQ 或真实模型。
 
+## 接收服务与恢复
+
+2.0.1 起，`cmd_run` 在消息库旁持有 `.service.lock` 文件锁。进程退出由系统释放，文件存在本身不能证明实例仍在运行。两个端口均成功监听后才允许 `Pipeline.start()` 恢复群操作、主题报和自动图片状态。离线命令也会构造 Pipeline，构造阶段不可接管在途任务。
+
+2026-12-12 用临时 SQLite、本机 HTTP 与双 WebSocket 复核。队列拒收返回 503，协作退出先停接入、再等队列处理完毕。满队列另用 5,000 个不同消息号验证停服后全部入库。断电与强杀不在此保证内。可复用用例见 [服务生命周期](../../../../tests/test_service.py)、[任务归属与停服](../../../../tests/test_onebot_reads.py)、[协议连接](../../../../tests/test_connection.py)。
+
 ## 删除旧脚本前保留行为
 
 0.9.9 清理旧手动摘要测试时，材料超过8000条、逐图 OCR/语义、长文本尾部、分块恢复、来源ID、完整HTML和失败残稿检查迁入 `test_period_summary.py`；日期接口移入 `test_summary_recovery.py`。历史 `partial` 报告的读取兼容与真实 `daily_status()` 的 done/missing/empty、跨日和只读检查仍需保留，不能仅以接口 Mock 代替。

@@ -34,16 +34,30 @@
 
 实际验证使用隔离资料根，核对安装程序及后台解释器归属、设置和数据库保留、系统卸载入口、更新重启后的版本及收尾。记录本地源验证和公开 Release 验证的各自结果。用户步骤见 [README 安装版](../../../../README.md#安装版) 和 [安装版资料使用指南](../../../../docs/使用与排障.md#安装版资料位置与复用)。
 
-使用独立测试密钥验证新链路。先构建后台并安装桌面依赖，为下面的 `$testPub`、`$testKey` 指定一对临时 Ed25519 公私钥路径。使用空闲的测试版本目录。
+### 双版本升级验收
+
+先核对低版来源。`--test-version` 只改变安装包和 Electron 版本，不能替代旧版 Python 后台。用对应源码和后台先打低版，保留其哈希，再构建高版。若复用旧产物，核对后台版本、与对应发行目录的哈希，以及桌面与安装源码差异。两个包使用同一对独立测试密钥、同一回环地址和独立的测试安装标识。临时私钥放在更新源之外。
+
+以下示例在仓库根目录的普通 PowerShell 执行。每次打包前确认当前版本的 `installer/build_backend.py` 构建已完成、桌面依赖已就绪；`$testPub`、`$testKey` 分别为临时 Ed25519 公钥和私钥路径。使用空闲的测试版本目录。
 
 ```powershell
-npm.cmd run build:installer --prefix desktop -- --test-feed http://127.0.0.1:17391/ --test-version 1.0.5 --test-public-key $testPub
-npm.cmd run build:installer --prefix desktop -- --test-feed http://127.0.0.1:17391/ --test-version 1.0.6 --test-public-key $testPub
-node installer/sign-release.mjs installer/dist/test/1.0.6 $testKey
-conda run -n msgx --no-capture-output python -s -m http.server 17391 --bind 127.0.0.1 --directory installer/dist/test/1.0.6
+# 在 2.0.0 源码与后台就绪时构建旧版
+npm.cmd run build:installer --prefix desktop -- --test-feed http://127.0.0.1:17392/ --test-version 2.0.0 --test-public-key $testPub
+# 在 2.0.1 源码与后台就绪时构建新版并签名
+npm.cmd run build:installer --prefix desktop -- --test-feed http://127.0.0.1:17392/ --test-version 2.0.1 --test-public-key $testPub
+conda run -n msgx --no-capture-output node installer/sign-release.mjs installer/dist/test/2.0.1 $testKey
+conda run -n msgx --no-capture-output python -s -m http.server 17392 --bind 127.0.0.1 --directory installer/dist/test/2.0.1
 ```
 
-安装低版本测试包，在回环更新源提供带签名的高版本。核对应用内提示、下载校验、重启版本及原资料读回。缺失签名、签名损坏、使用不同私钥时禁止交给安装器。历次旧版验收记录仅适用于当时实现。
+安装低版后，从当前用户卸载项的 `DisplayIcon` 核对实际路径和版本。用 `--msgx-data-root` 选择合成资料，隔离测试实例的资料指针、接收端口、协议目录和模型配置。核对服务启动及蓝点，点击前只请求清单与签名。点击一次「更新并重启」后检查旧进程收尾、新进程原位重开、注册版本与随包后台，重开时不再传资料路径，读回偏好、消息、报告和批注。缺失或错误签名不得下载，包摘要不符不得安装。只卸载本次创建的测试实例，复核资料保留。
+
+构建失败时记录失败阶段、版本、退出码和末尾日志。正式包使用仓库公钥，本地验收私钥不得用于正式清单。正式构建完成后若只欠发布者签名，见 [README 补签步骤](../../../../README.md#构建-windows-安装包)。
+
+### 历次隔离验收
+
+2026-12-12，Windows x64 隔离安装版 2.0.0 → 2.0.1。分别核对两个版本的后台哈希与对应发行产物一致。Ed25519 回环源测试中，错误签名未触发包下载，损坏包被 SHA-512 校验拒绝。正常升级自动出现蓝点，点击前未取包，点击一次后完整下载一次、旧服务退出码 0、NSIS 退出码 0。原位置自动重开 2.0.1，注册项、随包后台和自选资料路径一致。再次打开读回主题、账号、关键词、消息、三份报告、心得和筛选，新服务启停成功。卸载测试实例后配置与数据库 SHA-256 不变。使用独立密钥和合成资料，跳过 QQ 组件，未验收公开源或差分下载。
+
+若旧窗口已退出但注册版本未变，先核对旧 EXE 是否仍被占用、安装进程的退出码和实际路径。此次早期验收曾遇到残留测试进程占用，待系统释放并核对旧版哈希后，从空下载缓存重新完成整条链。不要仅凭下载完成或旧进程退出判定升级成功。
 
 2026-11-23 已用临时 Ed25519 密钥和独立 Windows 安装标识验证 91.0.1 → 91.0.2。伪签名触发零次安装包请求；有效签名配错误文件时下载校验拒绝安装，原窗口继续工作；正确附件经用户动作触发原位升级，新进程使用同一隔离资料根，标记文件保留。正式构建模式用测试密钥验证四个产物。此记录不涉及个人发布密钥或 GitHub 公开投放。持续回归入口为 `tests/test_desktop_update.cjs`。
 
