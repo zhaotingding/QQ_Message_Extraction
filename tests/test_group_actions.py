@@ -197,6 +197,35 @@ class GroupActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["state"] for item in job["groups"]], ["sent", "not_sent"])
         self.assertEqual(len(self.external_calls()), 1)
 
+    async def test_second_connection_after_preview_or_first_send_stops_broadcast(self):
+        preview = await self.preview()
+        extra = Connection()
+        self.pipe.ws_conns.add(extra)
+        with self.assertRaisesRegex(ValueError, "连接"):
+            await self.actions.confirm(preview["token"], True, ["11", "22"])
+        self.assertEqual(self.external_calls(), [])
+
+        self.pipe.ws_conns.remove(extra)
+        self.after_send = lambda: self.pipe.ws_conns.add(extra)
+        job = await self.execute(await self.preview())
+        self.assertEqual([item["state"] for item in job["groups"]], ["sent", "not_sent"])
+        self.assertEqual(len(self.external_calls()), 1)
+
+    async def test_leave_rechecks_saved_scope_after_last_role_query(self):
+        preview = await self.preview("leave")
+
+        async def change_during_role_query(action, *args, **kwargs):
+            result = await self.call(action, *args, **kwargs)
+            if action == "get_group_member_info":
+                self.pipe.watch.remove("11")
+            return result
+
+        self.pipe.call_action = change_during_role_query
+        job = await self.execute(preview)
+        self.assertEqual(self.external_calls(), [])
+        self.assertEqual(job["groups"][0]["state"], "not_sent")
+        self.assertEqual(self.store.departure_cutoffs("100"), {})
+
     async def test_missing_yaml_scope_fields_invalidate_confirmation(self):
         path = Path(self.temp.name)/"prefs.yaml"
         self.actions.prefs_path = path
@@ -216,7 +245,7 @@ class GroupActionTests(unittest.IsolatedAsyncioTestCase):
         session._init_protocol_session()
         connection = Connection()
         async def send(raw):
-            session.resolve_action({"echo": json.loads(raw)["echo"], "status": "async", "retcode": 1})
+            session.resolve_action(connection, {"echo": json.loads(raw)["echo"], "status": "async", "retcode": 1})
         connection.send_str = send
         session.ws_conns = {connection}
         with self.assertRaises(RuntimeError) as raised:
@@ -280,7 +309,7 @@ class GroupActionTests(unittest.IsolatedAsyncioTestCase):
                "message": "EventChecker Failed: NTEvent ServiceAndMethod:NodelKernelMsgService/sendMsg "
                           "ListenerName:NodelKernelMsgListener/onMsgInfoListUpdate EventRet:\\n\\n  \"result\":120"}
         async def send(text):
-            session.resolve_action({"echo": json.loads(text)["echo"], **raw})
+            session.resolve_action(connection, {"echo": json.loads(text)["echo"], **raw})
         connection.send_str = send
         session.ws_conns = {connection}
         with self.assertRaises(ActionRejected) as raised:

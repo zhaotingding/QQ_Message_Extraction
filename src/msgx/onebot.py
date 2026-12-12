@@ -125,7 +125,7 @@ async def _ws(request: web.Request) -> web.WebSocketResponse:
                 # 它是对我们 call_action 的应答，必须先于事件处理拦截，否则
                 # 会被当成消息提交、然后被「非群消息」静默丢弃。
                 if "echo" in event and "post_type" not in event:
-                    pipe.resolve_action(event)
+                    pipe.resolve_action(ws, event)
                     continue
                 if event.get("post_type") == "meta_event":
                     status = event.get("status")
