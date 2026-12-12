@@ -38,7 +38,6 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
         self.summarizer = Summarizer(self.cfg, self.store, self.llm)
         from .topic_reports import TopicReports
         self.topics = TopicReports(self.store, self.llm)
-        self.topics.recover_interrupted()
 
         # 老库的历史金额回填（幂等、一次性）。放在这里而不是 start()：`msgx stats`
         # 这类只读命令不会调 start()，但同样要显示「累计花费」，所以两条路都得走到。
@@ -77,6 +76,11 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
     # ---------- lifecycle ----------
 
     async def start(self) -> None:
+        # 只有取得消息库运行权并成功监听的接收服务，才能接管上次中断的任务。
+        self.store.recover_group_jobs()
+        self.departed_groups = self.store.departure_cutoffs(self.target_account)
+        self.topics.recover_interrupted()
+        self.store.recover_auto_images()
         self._ensure_summary_baselines(datetime.now(SHANGHAI).date())
         log.info("LLM 可用: %s | 预算上限 %.2f 元/日", self.llm.available, self.cfg["llm"]["max_daily_cost_cny"])
         if not self.llm.available:
@@ -99,26 +103,33 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
         n = self.store.requeue_failed_media()
         if n:
             log.info("已把 %d 张上次下载失败的图片重新排入处理队列", n)
+
     async def stop(self) -> None:
-        await self.topics.close()
-        await self.group_actions.close()  # 先固定外部操作结果，再关闭协议与数据库。
         self._stop.set()
-        # 连接后群同步和延迟断线检查也归本进程，停止时取消并等待后再关闭 Store。
-        tasks = [*self._tasks, *self._group_refresh_tasks]
-        if self._peer_watch is not None:
-            tasks.append(self._peer_watch)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await self.llm.close()
-        await self.media.close()
-        self.store.close()
+        try:
+            await self.topics.close()
+            await self.group_actions.close()
+            # 接入已停止，等原消费者处理完已接收的事件，包括已取出但尚未写库的一条。
+            if self._tasks:
+                await self.ingest_q.join()
+        finally:
+            tasks = [*self._tasks, *self._group_refresh_tasks]
+            if self._peer_watch is not None:
+                tasks.append(self._peer_watch)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await self.llm.close()
+            await self.media.close()
+            self.store.close()
 
     # ---------- ingest ----------
 
 
     async def submit(self, event: dict) -> bool:
         """非阻塞投递事件，由接入层调用。队列满时丢弃并计数，避免阻塞 WebSocket。"""
+        if self._stop.is_set():
+            return False
         try:
             self.ingest_q.put_nowait(event)
             return True
@@ -128,17 +139,14 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
             return False
 
     async def _ingest_loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                event = await asyncio.wait_for(self.ingest_q.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                continue
-            except asyncio.CancelledError:
-                raise
+        while True:
+            event = await self.ingest_q.get()
             try:
                 await self.handle_event(event)
             except Exception as e:  # noqa: BLE001
                 log.warning("事件处理失败: %s", e)
+            finally:
+                self.ingest_q.task_done()
 
     async def handle_event(self, event: dict) -> dict:
         self.counters["received"] += 1

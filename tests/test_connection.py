@@ -258,6 +258,7 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(evidence["self_id"], "123")
                 self.assertEqual(evidence["message_time"], event["time"])
                 self.assertGreater(evidence["received_at"], self.pipe.ws_connected_at)
+                self.pipe.ingest_q = asyncio.Queue(maxsize=1)
                 async with session.post(url + "/onebot", json=dict(event, message_id=3)) as response:
                     self.assertEqual(response.status, 200)
                 self.assertGreater(self.pipe.last_protocol_message["received_at"], evidence["received_at"])
@@ -265,9 +266,10 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                 for malformed in (dict(event, time="bad"), dict(event, sender="bad", message_id=4)):
                     self.pipe.note_protocol_message(malformed)
                 self.assertFalse(self.pipe.last_protocol_message)
-                self.pipe.submit = AsyncMock(return_value=False)
                 async with session.post(url + "/onebot", json=dict(event, message_id=5)) as response:
-                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.status, 503)
+                    self.assertNotEqual((await response.json())["retcode"], 0)
+                self.assertEqual(self.pipe.ingest_q.get_nowait()["message_id"], 3)
                 self.assertFalse(self.pipe.last_protocol_message)  # 队列拒收不能冒充恢复
                 await ws.close()
             finally:

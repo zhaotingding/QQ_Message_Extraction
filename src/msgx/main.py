@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import faulthandler
 import json
 import logging
@@ -91,12 +92,28 @@ async def cmd_run(cfg: dict, stop_file: str | None = None) -> None:
     stop_file 用于「协作退出」：界面点停止时只创建一个文件，由本进程在两次
     检查之间自行收尾退出。比直接 kill 安全 —— 不会打断正在写库或下载图片的动作。
     """
+    # 同一份资料即使换了端口，也只能有一个接收服务。进程退出时系统自动释放锁。
+    db = abs_path(cfg, "db_path").resolve()
+    db.parent.mkdir(parents=True, exist_ok=True)
+    with db.with_name(db.name + ".service.lock").open("a+b") as guard:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                guard.seek(0)
+                msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                raise
+            logging.getLogger("msgx").error("启动失败：该消息库已有接收服务在运行，请先停止原服务或选择另一份资料")
+            raise SystemExit(2) from exc
+        await _serve(cfg, stop_file)
+
+
+async def _start_listeners(runner: web.AppRunner, cfg: dict) -> None:
     log = logging.getLogger("msgx")
-    pipe = Pipeline(cfg)
-    await pipe.start()
-    app = build_app(cfg, pipe)
-    runner = web.AppRunner(app, access_log=None)
-    await runner.setup()
     host = cfg["onebot"]["host"]
     ws_port = int(cfg["onebot"]["ws_port"])
     http_port = int(cfg["onebot"]["http_port"])
@@ -115,10 +132,52 @@ async def cmd_run(cfg: dict, stop_file: str | None = None) -> None:
             log.error("           能返回 JSON 就说明服务已在运行，无需重复启动。")
             log.error("  若确实没有实例，用下面命令看谁占了端口：")
             log.error("           netstat -ano | findstr :%s", port)
-            await runner.cleanup()
-            await pipe.stop()
             raise SystemExit(2) from exc
 
+
+async def _serve(cfg: dict, stop_file: str | None) -> None:
+    log = logging.getLogger("msgx")
+    pipe = Pipeline(cfg)
+    app = build_app(cfg, pipe)
+    accepting = False
+
+    @web.middleware
+    async def ready_only(request, handler):
+        # 两个端口共用同一组路由。启动未完成时不能从先绑定的端口接收操作。
+        if not accepting:
+            raise web.HTTPServiceUnavailable(text="接收服务正在启动或停止")
+        return await handler(request)
+
+    app.middlewares.append(ready_only)
+    runner = web.AppRunner(app, access_log=None)
+    try:
+        await runner.setup()
+        await _start_listeners(runner, cfg)
+        await pipe.start()
+        accepting = True
+        await _wait_for_stop(pipe, cfg, stop_file)
+    finally:
+        accepting = False
+        # 先关反向 WS，否则 runner.cleanup 会一直等协议端断开。
+        closed = await pipe.close_ws_conns()
+        if closed:
+            log.info("已关闭 %s 个协议端连接，开始收尾", closed)
+        try:
+            await asyncio.wait_for(runner.cleanup(), timeout=10)
+        except asyncio.TimeoutError:
+            log.warning("服务端清理超时（10s），继续退出")
+        finally:
+            try:
+                await asyncio.wait_for(pipe.stop(), timeout=15)
+            except asyncio.TimeoutError:
+                log.warning("管道收尾超时（15s），继续退出")
+
+
+async def _wait_for_stop(pipe: Pipeline, cfg: dict, stop_file: str | None) -> None:
+    log = logging.getLogger("msgx")
+    host = cfg["onebot"]["host"]
+    ws_port = int(cfg["onebot"]["ws_port"])
+    http_port = int(cfg["onebot"]["http_port"])
     log.info("=" * 62)
     log.info("消息萃取服务已启动")
     log.info("  NapCat 反向 WS  : ws://%s:%s/onebot/ws", host, ws_port)
@@ -129,43 +188,14 @@ async def cmd_run(cfg: dict, stop_file: str | None = None) -> None:
         log.warning("  未配置当前 API 的密钥 —— 当前仅接收和存储消息")
     log.info("=" * 62)
 
-    stop_evt = asyncio.Event()
-    watcher: asyncio.Task | None = None
-    if stop_file:
-        marker = Path(stop_file)
-
-        async def _watch_stop() -> None:
-            while not stop_evt.is_set():
-                if marker.exists():
-                    log.info("检测到停止信号，正在安全退出…")
-                    stop_evt.set()
-                    return
-                await asyncio.sleep(1)
-
-        watcher = asyncio.create_task(_watch_stop(), name="stop-watch")
-        log.info("停止信号文件: %s", marker)
-
-    try:
-        await stop_evt.wait()
-    finally:
-        if watcher is not None:
-            watcher.cancel()
-        # 顺序不能反：必须先主动关掉反向 WS，再 runner.cleanup()。
-        # cleanup() 会等待所有活动连接处理完毕，而反向 WS 的处理器是
-        # `async for raw in ws` —— NapCat 只要不断线，它就永远不返回。
-        # 实测：NapCat 未连入时退出 0.6s；NapCat 连着时要卡 39s，
-        # 直到 aiohttp 心跳报 "No PONG received after 15.0 seconds" 才解开。
-        closed = await pipe.close_ws_conns()
-        if closed:
-            log.info("已关闭 %s 个协议端连接，开始收尾", closed)
-        try:
-            await asyncio.wait_for(runner.cleanup(), timeout=10)
-        except asyncio.TimeoutError:
-            log.warning("服务端清理超时（10s），继续退出")
-        try:
-            await asyncio.wait_for(pipe.stop(), timeout=15)
-        except asyncio.TimeoutError:
-            log.warning("管道收尾超时（15s），继续退出")
+    if not stop_file:
+        await asyncio.Event().wait()  # 命令行运行由 Ctrl+C 取消。
+        return
+    marker = Path(stop_file)
+    log.info("停止信号文件: %s", marker)
+    while not marker.exists():
+        await asyncio.sleep(1)
+    log.info("检测到停止信号，正在安全退出…")
 
 
 async def cmd_inject(cfg: dict, payload: str) -> None:

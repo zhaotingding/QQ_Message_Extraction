@@ -21,7 +21,6 @@ class GroupActions:
         self.busy = False
         self.stop_wait = asyncio.Event()
         self.active_id = ""
-        self.pipe.store.recover_group_jobs()
 
     def _scope(self):
         account = str(self.pipe.target_account or "")
