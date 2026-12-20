@@ -69,6 +69,20 @@ def setup_logging(level: str, log_path: Path | None = None) -> None:
     logging.getLogger().addHandler(handler)
 
 
+def _lower_service_priority() -> bool:
+    """将 Windows 后台常驻接收服务设为低于正常优先级，避免 OCR 突发抢占前台与桌面合成。"""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.SetPriorityClass.restype = wintypes.BOOL
+    return bool(kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00004000))  # BELOW_NORMAL_PRIORITY_CLASS
+
+
 def _open_service_fault_log(path: Path) -> TextIO | None:
     """致命错误直接写文件描述符；服务结束前必须保持该句柄打开。"""
     stream = None
@@ -328,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
     log = logging.getLogger("msgx")
     fault_log = None
     if is_service:
+        _lower_service_priority()
         log.info("服务进程开始启动（PID %s）", os.getpid())
         fault_log = _open_service_fault_log(abs_path(cfg, "db_path").parent / "logs/service-fault.log")
     try:

@@ -365,6 +365,71 @@ with tempfile.TemporaryDirectory() as directory:
           and not store.conn.execute("SELECT media_path FROM message_images WHERE message_row=?", (new_id,)).fetchone()[0])
     store.close()
 
+print("\n=== 本地 OCR 线程限流配置 ===")
+from msgx.media import OCR_INTER_THREADS, OCR_INTRA_THREADS, _build_ocr_engine  # noqa: E402
+
+
+def ocr_thread_cap_tests() -> None:
+    import types
+    from unittest.mock import patch
+
+    class FakeSessionOptions:
+        def __init__(self):
+            self.intra_op_num_threads = 0
+            self.inter_op_num_threads = 0
+            self.entries: dict[str, str] = {}
+
+        def add_session_config_entry(self, key: str, value: str) -> None:
+            self.entries[key] = value
+
+    fake_utils = types.ModuleType("rapidocr_onnxruntime.utils")
+    fake_utils.SessionOptions = FakeSessionOptions
+    fake_pkg = types.ModuleType("rapidocr_onnxruntime")
+    fake_pkg.utils = fake_utils
+
+    class FakeRapidOCR:
+        def __init__(self):
+            self.opt = fake_utils.SessionOptions()
+
+    with patch.dict(sys.modules, {"rapidocr_onnxruntime": fake_pkg, "rapidocr_onnxruntime.utils": fake_utils}):
+        engine = _build_ocr_engine(FakeRapidOCR, "rapidocr_onnxruntime")
+        check("rapidocr_onnxruntime 会话限制线程数并关闭自旋忙等",
+              engine.opt.intra_op_num_threads == OCR_INTRA_THREADS
+              and engine.opt.inter_op_num_threads == OCR_INTER_THREADS
+              and engine.opt.entries.get("session.intra_op.allow_spinning") == "0"
+              and engine.opt.entries.get("session.inter_op.allow_spinning") == "0")
+        check("构建完成后恢复原始 SessionOptions", fake_utils.SessionOptions is FakeSessionOptions)
+
+        class BrokenRapidOCR:
+            def __init__(self):
+                raise RuntimeError("boom")
+
+        failed = False
+        try:
+            _build_ocr_engine(BrokenRapidOCR, "rapidocr_onnxruntime")
+        except RuntimeError:
+            failed = True
+        check("构建失败也恢复原始 SessionOptions", failed and fake_utils.SessionOptions is FakeSessionOptions)
+
+
+ocr_thread_cap_tests()
+
+if os.name == "nt":
+    import subprocess
+    code = (
+        f"import ctypes, sys; sys.path.insert(0, {str(PROJ / 'src')!r}); from ctypes import wintypes; "
+        "from msgx.main import _lower_service_priority; "
+        "ok = _lower_service_priority(); "
+        "k32 = ctypes.WinDLL('kernel32'); "
+        "k32.GetCurrentProcess.restype = wintypes.HANDLE; "
+        "k32.GetPriorityClass.argtypes = [wintypes.HANDLE]; "
+        "k32.GetPriorityClass.restype = wintypes.DWORD; "
+        "pri = k32.GetPriorityClass(k32.GetCurrentProcess()); "
+        "sys.exit(0 if ok and pri == 0x4000 else 1)"
+    )
+    res = subprocess.run([sys.executable, "-s", "-c", code], check=False)
+    check("Windows 后台服务进程可真实降至 BELOW_NORMAL_PRIORITY_CLASS", res.returncode == 0)
+
 print()
 if fails:
     print(f"存在 {len(fails)} 项失败: {fails}")

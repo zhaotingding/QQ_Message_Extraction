@@ -27,6 +27,10 @@ VISION_PROMPT = (
 
 ERROR_HINTS = ("error", "exception", "traceback", "failed", "报错", "错误", "失败", "异常")
 
+# 后台图片 OCR 的本地推理线程上限，避免 ONNX/OpenBLAS/OpenCV 默认拉满核心并自旋忙等。
+OCR_INTRA_THREADS = 2
+OCR_INTER_THREADS = 1
+
 
 @dataclass(frozen=True)
 class DownloadedImage:
@@ -87,6 +91,9 @@ def _decodable(data: bytes) -> bool:
 
 
 def _load_ocr():
+    # 在惰性导入 numpy/OpenBLAS/ONNX 前先限定线程环境变量，避免底层线程池按全核展开。
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(OCR_INTRA_THREADS))
+    os.environ.setdefault("OMP_NUM_THREADS", str(OCR_INTRA_THREADS))
     try:
         from rapidocr_onnxruntime import RapidOCR  # type: ignore
         return RapidOCR, "rapidocr_onnxruntime"
@@ -97,6 +104,36 @@ def _load_ocr():
         return RapidOCR, "rapidocr"
     except ImportError:
         return None, ""
+
+
+def _build_ocr_engine(cls, mod: str):
+    """创建本地 OCR 实例，并限制 OpenCV 与 ONNX Runtime 线程数及自旋忙等。"""
+    try:
+        import cv2  # type: ignore
+        cv2.setNumThreads(OCR_INTRA_THREADS)
+    except ImportError:
+        pass
+
+    if mod != "rapidocr_onnxruntime":
+        return cls()
+
+    import rapidocr_onnxruntime.utils as rapidocr_utils  # type: ignore
+
+    orig_session_options = rapidocr_utils.SessionOptions
+
+    def _capped_session_options():
+        opt = orig_session_options()
+        opt.intra_op_num_threads = OCR_INTRA_THREADS
+        opt.inter_op_num_threads = OCR_INTER_THREADS
+        opt.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opt.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        return opt
+
+    rapidocr_utils.SessionOptions = _capped_session_options
+    try:
+        return cls()
+    finally:
+        rapidocr_utils.SessionOptions = orig_session_options
 
 
 class MediaWorker:
@@ -141,7 +178,7 @@ class MediaWorker:
                 log.warning("未安装 OCR 引擎，图片将只做下载与去重（pip install rapidocr-onnxruntime）")
             else:
                 try:
-                    self._ocr = cls()
+                    self._ocr = _build_ocr_engine(cls, mod)
                     self._ocr_mod = mod
                     log.info("OCR 引擎就绪: %s", mod)
                 except Exception as e:  # noqa: BLE001
