@@ -24,7 +24,7 @@
 | 群发二次确认、发送间隔与停止、逐群结果、退群与历史留存 | [msgx-group-operations](.agents/skills/msgx-group-operations/SKILL.md) |
 | 测试隔离、Electron／旧 Tk 验收、精简或迁移测试用例 | [msgx-maintenance](.agents/skills/msgx-maintenance/SKILL.md) |
 | 设置子页独立保存、YAML 覆盖、API 档案与凭据 | [msgx-config-credentials](.agents/skills/msgx-config-credentials/SKILL.md) |
-| 图片本地初筛、独立图片 API、自动分析限额及语义入库 | [msgx-image-analysis](.agents/skills/msgx-image-analysis/SKILL.md) |
+| 本地 OCR 高占用与初始化、图片初筛、独立图片 API、自动分析限额及语义入库 | [msgx-image-analysis](.agents/skills/msgx-image-analysis/SKILL.md) |
 | 消息首屏、群与发送者组合筛选、关键词与本人检索、活跃度及 SQLite 迁移 | [msgx-message-queries](.agents/skills/msgx-message-queries/SKILL.md) |
 | 日周月报、手动增量主题报、请求恢复及原币支出 | [msgx-summary-accounting](.agents/skills/msgx-summary-accounting/SKILL.md) |
 | Electron 页面导航、关键词定位与返回、服务启停、扫码和阅读交互 | [msgx-desktop-ui](.agents/skills/msgx-desktop-ui/SKILL.md) |

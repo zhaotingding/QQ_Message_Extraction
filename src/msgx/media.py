@@ -8,6 +8,7 @@ import hashlib
 import logging
 import os
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,7 @@ ERROR_HINTS = ("error", "exception", "traceback", "failed", "报错", "错误", 
 # 后台图片 OCR 的本地推理线程上限，避免 ONNX/OpenBLAS/OpenCV 默认拉满核心并自旋忙等。
 OCR_INTRA_THREADS = 2
 OCR_INTER_THREADS = 1
+_OCR_BUILD_LOCK = threading.Lock()  # 不同工作器共用 OpenCV 和 RapidOCR 的模块级配置。
 
 
 @dataclass(frozen=True)
@@ -91,9 +93,14 @@ def _decodable(data: bytes) -> bool:
 
 
 def _load_ocr():
-    # 在惰性导入 numpy/OpenBLAS/ONNX 前先限定线程环境变量，避免底层线程池按全核展开。
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", str(OCR_INTRA_THREADS))
-    os.environ.setdefault("OMP_NUM_THREADS", str(OCR_INTRA_THREADS))
+    # 原生线程池在导入时读取环境。OMP 允许用逗号列出嵌套层数，取最外层的限制。
+    for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS"):
+        try:
+            inherited = int(os.environ.get(name, "0").partition(",")[0])
+        except ValueError:
+            inherited = 0
+        limit = inherited if 0 < inherited < OCR_INTRA_THREADS else OCR_INTRA_THREADS
+        os.environ[name] = str(limit)
     try:
         from rapidocr_onnxruntime import RapidOCR  # type: ignore
         return RapidOCR, "rapidocr_onnxruntime"
@@ -108,32 +115,44 @@ def _load_ocr():
 
 def _build_ocr_engine(cls, mod: str):
     """创建本地 OCR 实例，并限制 OpenCV 与 ONNX Runtime 线程数及自旋忙等。"""
-    try:
-        import cv2  # type: ignore
-        cv2.setNumThreads(OCR_INTRA_THREADS)
-    except ImportError:
-        pass
+    with _OCR_BUILD_LOCK:
+        try:
+            import cv2  # type: ignore
+        except ImportError:
+            cv_threads = "未加载"
+        else:
+            if cv2.getNumThreads() > OCR_INTRA_THREADS:
+                cv2.setNumThreads(OCR_INTRA_THREADS)
+            cv_threads = cv2.getNumThreads()
 
-    if mod != "rapidocr_onnxruntime":
-        return cls()
+        if mod != "rapidocr_onnxruntime":
+            return cls()
 
-    import rapidocr_onnxruntime.utils as rapidocr_utils  # type: ignore
+        # 1.2.3 在构造期间直接创建会话。串行替换并只给当前构建线程设置参数。
+        import rapidocr_onnxruntime.utils as rapidocr_utils  # type: ignore
 
-    orig_session_options = rapidocr_utils.SessionOptions
+        owner = threading.get_ident()
+        orig_session_options = rapidocr_utils.SessionOptions
 
-    def _capped_session_options():
-        opt = orig_session_options()
-        opt.intra_op_num_threads = OCR_INTRA_THREADS
-        opt.inter_op_num_threads = OCR_INTER_THREADS
-        opt.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        opt.add_session_config_entry("session.inter_op.allow_spinning", "0")
-        return opt
+        def _capped_session_options():
+            opt = orig_session_options()
+            if threading.get_ident() == owner:
+                opt.intra_op_num_threads = OCR_INTRA_THREADS
+                opt.inter_op_num_threads = OCR_INTER_THREADS
+                opt.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                opt.add_session_config_entry("session.inter_op.allow_spinning", "0")
+            return opt
 
-    rapidocr_utils.SessionOptions = _capped_session_options
-    try:
-        return cls()
-    finally:
-        rapidocr_utils.SessionOptions = orig_session_options
+        rapidocr_utils.SessionOptions = _capped_session_options
+        try:
+            engine = cls()
+        finally:
+            rapidocr_utils.SessionOptions = orig_session_options
+
+    log.info("OCR 线程配置：ONNX 算子内 %d、算子间 %d，自旋关闭；OpenCV %s；OpenBLAS / OMP 环境上限 %s / %s",
+             OCR_INTRA_THREADS, OCR_INTER_THREADS, cv_threads,
+             os.environ.get("OPENBLAS_NUM_THREADS"), os.environ.get("OMP_NUM_THREADS"))
+    return engine
 
 
 class MediaWorker:
@@ -149,6 +168,7 @@ class MediaWorker:
         self._ocr = None
         self._ocr_mod = ""
         self._ocr_tried = False
+        self._ocr_init_lock = threading.Lock()
         self._session: aiohttp.ClientSession | None = None
         self._sem = asyncio.Semaphore(2)
         self._min_interval = 60.0 / max(1, int(self.mcfg.get("images_per_minute", 60)))
@@ -171,19 +191,23 @@ class MediaWorker:
             await self._session.close()
 
     def _get_ocr(self):
-        if not self._ocr_tried:
-            self._ocr_tried = True
-            cls, mod = _load_ocr()
-            if cls is None:
-                log.warning("未安装 OCR 引擎，图片将只做下载与去重（pip install rapidocr-onnxruntime）")
-            else:
-                try:
+        # 同一工作器只尝试一次。并发的首批图片等待这次尝试结束再读取结果。
+        with self._ocr_init_lock:
+            if self._ocr_tried:
+                return self._ocr
+            try:
+                cls, mod = _load_ocr()
+                if cls is None:
+                    log.warning("未安装 OCR 引擎，图片将只做下载与去重（pip install rapidocr-onnxruntime）")
+                else:
                     self._ocr = _build_ocr_engine(cls, mod)
                     self._ocr_mod = mod
                     log.info("OCR 引擎就绪: %s", mod)
-                except Exception as e:  # noqa: BLE001
-                    log.warning("OCR 初始化失败: %s", e)
-        return self._ocr
+            except Exception as e:  # noqa: BLE001
+                # 原生库加载和模型构建都可能失败，已下载的图片仍可保存和手动识别。
+                log.warning("OCR 初始化失败: %s", e)
+            self._ocr_tried = True
+            return self._ocr
 
     def _ocr_sync(self, path: Path) -> str:
         engine = self._get_ocr()

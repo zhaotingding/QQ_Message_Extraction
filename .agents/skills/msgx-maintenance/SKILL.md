@@ -14,6 +14,7 @@ description: 选择或维护 msgx 的隔离测试、Electron 交互验收、旧 
 | 改动 | 验证入口与范围 |
 |---|---|
 | Python 业务或缺陷 | `conda run -n msgx --no-capture-output python -s tests/test_<domain>.py`，先选能够暴露该行为的现有组 |
+| OCR 资源占用与接收响应 | `test_media.py` 检查并发初始化、线程配置和恢复，`test_service_logging.py` 验证降优先级失败仍可启动。按[真实会话复测方法](../msgx-image-analysis/references/screening.md#本地-ocr-与线程限制)在新进程比较同一批合成图的逐图文本、CPU 时间、耗时、线程与内存峰值。向隔离服务连续送图，期间通过 `/onebot` 上报文字，测 `/health` 响应并从临时库核对实际入库和模型请求数。 |
 | Electron 页面、IPC、桌面后端或接收进程联动 | `conda run -n msgx --no-capture-output node tests/electron_smoke.cjs`。父脚本打开隔离窗口，并向 reader、settings、messages 子检查传入同一窗口的验收接口。 |
 | 旧 Tk 对照界面 | 对应 `test_gui*`、`test_realtime_gui.py` 或阅读/主题组；结果只覆盖旧 Tk |
 | 跨模块整合 | 确有必要时运行 `conda run -n msgx --no-capture-output python -s tests/run_all.py`；该清单不替代 Electron 入口 |

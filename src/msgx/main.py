@@ -80,7 +80,13 @@ def _lower_service_priority() -> bool:
     kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel32.SetPriorityClass.restype = wintypes.BOOL
-    return bool(kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00004000))  # BELOW_NORMAL_PRIORITY_CLASS
+    log = logging.getLogger("msgx")
+    if kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), 0x00004000):  # BELOW_NORMAL_PRIORITY_CLASS
+        log.info("接收服务进程优先级已设为 BelowNormal")
+        return True
+    # 降优先级失败不应中断消息接收，记录系统错误码供排查。
+    log.warning("接收服务优先级设置失败（Windows 错误码 %d），沿用原优先级继续启动", ctypes.get_last_error())
+    return False
 
 
 def _open_service_fault_log(path: Path) -> TextIO | None:

@@ -10,8 +10,11 @@ import sys
 import json
 import hashlib
 import time
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 
 PROJ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJ / "src"))
@@ -170,7 +173,6 @@ import copy  # noqa: E402
 
 async def digest_reuse_tests():
     """真实本机 HTTP 下载不重读文件；file: 来源恰好读取一次计算 digest。"""
-    from unittest.mock import patch
     from types import SimpleNamespace
 
     with tempfile.TemporaryDirectory() as directory:
@@ -366,12 +368,25 @@ with tempfile.TemporaryDirectory() as directory:
     store.close()
 
 print("\n=== 本地 OCR 线程限流配置 ===")
-from msgx.media import OCR_INTER_THREADS, OCR_INTRA_THREADS, _build_ocr_engine  # noqa: E402
+from msgx.media import OCR_INTER_THREADS, OCR_INTRA_THREADS, _build_ocr_engine, _load_ocr  # noqa: E402
 
 
 def ocr_thread_cap_tests() -> None:
     import types
-    from unittest.mock import patch
+
+    # 模拟从其它启动环境继承的线程数，避免测试时预先加载真实的原生线程池。
+    with patch.dict(sys.modules, {"rapidocr_onnxruntime": None, "rapidocr": None}):
+        for inherited, expected in ((None, "2"), ("1", "1"), ("2", "2"), ("8", "2"), ("16", "2")):
+            with patch.dict(os.environ):
+                names = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS")
+                for name in names:
+                    if inherited is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = inherited
+                _load_ocr()
+                check(f"OCR 导入前限制继承线程数 {inherited} → {expected}",
+                      all(os.environ.get(name) == expected for name in names))
 
     class FakeSessionOptions:
         def __init__(self):
@@ -411,8 +426,73 @@ def ocr_thread_cap_tests() -> None:
             failed = True
         check("构建失败也恢复原始 SessionOptions", failed and fake_utils.SessionOptions is FakeSessionOptions)
 
+        # 强制第一份构建先退出。如果替换范围交叠，第二份会拿到默认值并把旧包装遗留在模块内。
+        first_inside, second_inside, first_done = Event(), Event(), Event()
+
+        def first_factory():
+            first_inside.set()
+            second_inside.wait(0.5)
+            return FakeRapidOCR()
+
+        def second_factory():
+            second_inside.set()
+            if not first_done.wait(5):
+                raise TimeoutError("首个构建未结束")
+            return FakeRapidOCR()
+
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(_build_ocr_engine, first_factory, "rapidocr_onnxruntime")
+            if not first_inside.wait(5):
+                raise TimeoutError("未进入首个构建")
+            other = fake_utils.SessionOptions()
+            second = pool.submit(_build_ocr_engine, second_factory, "rapidocr_onnxruntime")
+            try:
+                first_engine = first.result(timeout=5)
+            finally:
+                first_done.set()
+            second_engine = second.result(timeout=5)
+        check("临时配置不影响其它线程独立创建的会话", other.intra_op_num_threads == 0 and not other.entries)
+        check("并发构建均限流且完整恢复原始构造器",
+              all(item.opt.intra_op_num_threads == OCR_INTRA_THREADS for item in (first_engine, second_engine))
+              and fake_utils.SessionOptions is FakeSessionOptions)
+
+
+def ocr_first_use_tests() -> None:
+    # 同一工作器的第二次调用须等待首次初始化，不能把正在构建误判成没有 OCR。
+    with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(2) as pool:
+        cfg = copy.deepcopy(DEFAULTS)
+        cfg["app"]["media_dir"] = folder
+        worker = MediaWorker(cfg, None, None)
+        building, other_returned = Event(), Event()
+        shared = object()
+
+        def build(*_args):
+            building.set()
+            other_returned.wait(0.5)
+            return shared
+
+        def other_call():
+            result = worker._get_ocr()
+            other_returned.set()
+            return result
+
+        with patch("msgx.media._load_ocr", return_value=(object, "rapidocr_onnxruntime")), \
+                patch("msgx.media._build_ocr_engine", side_effect=build) as create:
+            first = pool.submit(worker._get_ocr)
+            if not building.wait(5):
+                raise TimeoutError("未进入工作器初始化")
+            second = pool.submit(other_call)
+            check("同一工作器并发首次调用共享就绪的 OCR 引擎",
+                  first.result(timeout=5) is shared and second.result(timeout=5) is shared and create.call_count == 1)
+
+        failed = MediaWorker(cfg, None, None)
+        with patch("msgx.media._load_ocr", side_effect=OSError("模拟依赖加载失败")) as load:
+            check("原生库加载失败只尝试一次，后续图片跳过 OCR",
+                  failed._get_ocr() is None and failed._get_ocr() is None and load.call_count == 1)
+
 
 ocr_thread_cap_tests()
+ocr_first_use_tests()
 
 if os.name == "nt":
     import subprocess

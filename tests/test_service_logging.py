@@ -100,6 +100,20 @@ class ServiceLoggingTests(unittest.TestCase):
         saved = self.path.read_text(encoding="utf-8")
         self.assertIn("服务进程开始启动（PID", saved)
         self.assertIn("服务进程已正常退出（退出码 0）", saved)
+        if sys.platform == "win32":
+            self.assertIn("BelowNormal", saved)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows 进程优先级")
+    def test_priority_denied_warns_once_and_still_starts_service(self):
+        with patch.object(app, "load", return_value=self.cfg), \
+                patch.object(app, "cmd_run", new=AsyncMock()) as run, \
+                patch("ctypes.WinDLL") as dll, patch("ctypes.get_last_error", return_value=5):
+            dll.return_value.SetPriorityClass.return_value = 0
+            self.assertEqual(app.main(["run"]), 0)
+        run.assert_awaited_once()
+        saved = self.path.read_text(encoding="utf-8")
+        self.assertEqual(saved.count("Windows 错误码 5"), 1)
+        self.assertNotIn("BelowNormal", saved)
 
     def test_fault_log_keeps_live_handle_until_service_finishes(self):
         handles = []
@@ -167,9 +181,11 @@ class ServiceLoggingTests(unittest.TestCase):
     def test_non_service_command_does_not_create_service_log(self):
         with patch.object(app, "load", return_value=self.cfg), \
                 patch.object(app, "cmd_stats", new=AsyncMock()), \
+                patch.object(app, "_lower_service_priority") as priority, \
                 patch.object(app, "_open_service_fault_log") as fault_log:
             self.assertEqual(app.main(["stats"]), 0)
         fault_log.assert_not_called()
+        priority.assert_not_called()
         self.assertFalse(self.path.exists())
         self.assertFalse((self.path.parent / "service-fault.log").exists())
 
