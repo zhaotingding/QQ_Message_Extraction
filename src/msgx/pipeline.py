@@ -11,7 +11,7 @@ from .config import api_key, load
 from .llm import LLM
 from .media import MediaWorker
 from .models import Msg, parse_onebot_event
-from .prefs import skip_reason
+from .prefs import RELATED_ONLY, skip_reason
 from .store import Store
 from .summarize import Summarizer
 
@@ -38,7 +38,6 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
         self.summarizer = Summarizer(self.cfg, self.store, self.llm)
         from .topic_reports import TopicReports
         self.topics = TopicReports(self.store, self.llm)
-        self.topics.recover_interrupted()
 
         # 老库的历史金额回填（幂等、一次性）。放在这里而不是 start()：`msgx stats`
         # 这类只读命令不会调 start()，但同样要显示「累计花费」，所以两条路都得走到。
@@ -77,6 +76,11 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
     # ---------- lifecycle ----------
 
     async def start(self) -> None:
+        # 只有取得消息库运行权并成功监听的接收服务，才能接管上次中断的任务。
+        self.store.recover_group_jobs()
+        self.departed_groups = self.store.departure_cutoffs(self.target_account)
+        self.topics.recover_interrupted()
+        self.store.recover_auto_images()
         self._ensure_summary_baselines(datetime.now(SHANGHAI).date())
         log.info("LLM 可用: %s | 预算上限 %.2f 元/日", self.llm.available, self.cfg["llm"]["max_daily_cost_cny"])
         if not self.llm.available:
@@ -99,26 +103,33 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
         n = self.store.requeue_failed_media()
         if n:
             log.info("已把 %d 张上次下载失败的图片重新排入处理队列", n)
+
     async def stop(self) -> None:
-        await self.topics.close()
-        await self.group_actions.close()  # 先固定外部操作结果，再关闭协议与数据库。
         self._stop.set()
-        # 连接后群同步和延迟断线检查也归本进程，停止时取消并等待后再关闭 Store。
-        tasks = [*self._tasks, *self._group_refresh_tasks]
-        if self._peer_watch is not None:
-            tasks.append(self._peer_watch)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await self.llm.close()
-        await self.media.close()
-        self.store.close()
+        try:
+            await self.topics.close()
+            await self.group_actions.close()
+            # 接入已停止，等原消费者处理完已接收的事件，包括已取出但尚未写库的一条。
+            if self._tasks:
+                await self.ingest_q.join()
+        finally:
+            tasks = [*self._tasks, *self._group_refresh_tasks]
+            if self._peer_watch is not None:
+                tasks.append(self._peer_watch)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await self.llm.close()
+            await self.media.close()
+            self.store.close()
 
     # ---------- ingest ----------
 
 
     async def submit(self, event: dict) -> bool:
         """非阻塞投递事件，由接入层调用。队列满时丢弃并计数，避免阻塞 WebSocket。"""
+        if self._stop.is_set():
+            return False
         try:
             self.ingest_q.put_nowait(event)
             return True
@@ -128,17 +139,14 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
             return False
 
     async def _ingest_loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                event = await asyncio.wait_for(self.ingest_q.get(), timeout=1.0)
-            except asyncio.TimeoutError:
-                continue
-            except asyncio.CancelledError:
-                raise
+        while True:
+            event = await self.ingest_q.get()
             try:
                 await self.handle_event(event)
             except Exception as e:  # noqa: BLE001
                 log.warning("事件处理失败: %s", e)
+            finally:
+                self.ingest_q.task_done()
 
     async def handle_event(self, event: dict) -> dict:
         self.counters["received"] += 1
@@ -169,14 +177,18 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
             self.counters["skipped"] += 1
             return {"ok": False, "reason": f"群 {msg.group_id} 不在监听列表"}
 
-        # 名单中的发言人直接丢弃；普通纯图片过滤仍保留图片供本地 OCR 和手动选择。
-        reason = skip_reason(msg, self.cfg.get("filters") or {})
+        # 短消息可能正是对本人的提问。先核实协议关系，发言人屏蔽和类型过滤仍优先。
+        account = self_id if self_id.isdigit() and self_id != "0" else ""
+        filters = self.cfg.get("filters") or {}
+        related = False
+        if msg.link_only or filters.get("min_text_length"):
+            related = self.store.is_related_message(msg, account)
+        reason = skip_reason(msg, filters, related=related)
         if reason:
             self.counters["filtered"] += 1
-            # 过滤记录默认不进入摘要；保留可下载图片，OCR 不调用模型。
-            if reason in ("纯表情", "纯图片"):
-                row_id = self.store.insert_message(msg, self.group_name(msg.group_id), self_id if self_id.isdigit() and self_id != "0" else "",
-                                                   filtered=True)
+            if reason in ("纯表情", "纯图片", RELATED_ONLY):
+                row_id = self.store.insert_message(msg, self.group_name(msg.group_id), account,
+                                                   filtered=True, local_only=reason == RELATED_ONLY)
                 if row_id is None:
                     self.counters["duplicate"] += 1
                     return {"ok": True, "duplicate": True, "filtered": True}
@@ -184,7 +196,7 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
             return {"ok": False, "reason": f"已按过滤规则丢弃: {reason}"}
 
         name = self.group_name(msg.group_id)
-        row_id = self.store.insert_message(msg, name, self_id if self_id.isdigit() and self_id != "0" else "")
+        row_id = self.store.insert_message(msg, name, account)
         if row_id is None:
             self.counters["duplicate"] += 1
             return {"ok": True, "duplicate": True}
@@ -229,10 +241,10 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
             try:
                 await asyncio.sleep(6 * 3600)
                 count, paths = self.store.prune_records(
-                    int(self.cfg["retention"]["keep_days_raw"]),
-                    int(self.cfg["retention"]["keep_days_media"]),
+                    self.cfg["retention"]["keep_days_raw"],
+                    self.cfg["retention"]["keep_days_media"],
                 )
-                removed = await asyncio.to_thread(self.store.remove_expired_files, paths)
+                removed = await asyncio.to_thread(self.store.remove_expired_files, paths, self.media.media_dir)
                 log.info("清理完成: %s", {"messages_deleted": count, "media_files_deleted": removed})
             except asyncio.CancelledError:
                 raise

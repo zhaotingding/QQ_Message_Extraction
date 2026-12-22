@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import aiohttp
 from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from msgx.config import DEFAULTS
@@ -229,6 +230,32 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                 await self.pipe.close_ws_conns()
                 await runner.cleanup()
 
+    async def test_action_reply_belongs_to_the_requesting_connection(self):
+        async with TestClient(TestServer(build_app(self.cfg, self.pipe))) as client:
+            first = await client.ws_connect("/onebot/ws")
+            owner = next(iter(self.pipe.ws_conns))
+            second = await client.ws_connect("/onebot/ws")
+            other = next(ws for ws in self.pipe.ws_conns if ws is not owner)
+            async with asyncio.TaskGroup() as calls:
+                query = calls.create_task(self.pipe.call_action("get_login_info", connection=owner))
+                other_query = calls.create_task(self.pipe.call_action("get_login_info", connection=other))
+                request = await first.receive_json(timeout=2)
+                other_request = await second.receive_json(timeout=2)
+                # 第二条连接先给出相同 echo 的回执，再回复自己的查询。
+                reply = {"status": "ok", "retcode": 0, "data": {"user_id": 200}}
+                await second.send_json({**reply, "echo": request["echo"]})
+                await second.send_json({**reply, "echo": other_request["echo"]})
+                self.assertEqual(await other_query, {"user_id": 200})
+                await first.send_json({**reply, "echo": request["echo"], "data": {"user_id": 100}})
+                self.assertEqual(await query, {"user_id": 100})
+
+            pending = asyncio.create_task(self.pipe.call_action("get_group_list", connection=owner))
+            await first.receive_json(timeout=2)
+            await first.close()
+            with self.assertRaisesRegex(RuntimeError, "断开"):
+                await asyncio.wait_for(pending, timeout=1)
+            self.assertFalse(self.pipe._action_futs)
+
     async def test_login_evidence_requires_new_protocol_group_message(self):
         runner = web.AppRunner(build_app(self.cfg, self.pipe))
         await runner.setup()
@@ -258,6 +285,7 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(evidence["self_id"], "123")
                 self.assertEqual(evidence["message_time"], event["time"])
                 self.assertGreater(evidence["received_at"], self.pipe.ws_connected_at)
+                self.pipe.ingest_q = asyncio.Queue(maxsize=1)
                 async with session.post(url + "/onebot", json=dict(event, message_id=3)) as response:
                     self.assertEqual(response.status, 200)
                 self.assertGreater(self.pipe.last_protocol_message["received_at"], evidence["received_at"])
@@ -265,9 +293,10 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
                 for malformed in (dict(event, time="bad"), dict(event, sender="bad", message_id=4)):
                     self.pipe.note_protocol_message(malformed)
                 self.assertFalse(self.pipe.last_protocol_message)
-                self.pipe.submit = AsyncMock(return_value=False)
                 async with session.post(url + "/onebot", json=dict(event, message_id=5)) as response:
-                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.status, 503)
+                    self.assertNotEqual((await response.json())["retcode"], 0)
+                self.assertEqual(self.pipe.ingest_q.get_nowait()["message_id"], 3)
                 self.assertFalse(self.pipe.last_protocol_message)  # 队列拒收不能冒充恢复
                 await ws.close()
             finally:

@@ -21,7 +21,6 @@ class GroupActions:
         self.busy = False
         self.stop_wait = asyncio.Event()
         self.active_id = ""
-        self.pipe.store.recover_group_jobs()
 
     def _scope(self):
         account = str(self.pipe.target_account or "")
@@ -37,7 +36,15 @@ class GroupActions:
             saved_watch = tuple(sorted(str(gid) for gid in data["groups"]))
             if str(data["qq_account"]) != account or saved_watch != watch:
                 raise ValueError("保存的账号或统计群已变化，请重启服务后重新预览")
-        return account, watch
+        live = [ws for ws in self.pipe.ws_conns if not ws.closed]
+        if len(live) != 1:
+            raise ValueError("需要唯一且已连接的目标 QQ 协议连接，当前不能安全操作")
+        return account, watch, live[0]
+
+    def _check_scope(self, preview):
+        account, watch, connection = self._scope()
+        if (account, watch) != (preview["account"], preview["watch"]) or connection is not preview["connection"]:
+            raise ValueError("账号、统计群或协议连接已变化，请重新预览")
 
     async def _members(self, connection, account):
         info = await self.pipe.call_action("get_login_info", {}, connection=connection)
@@ -60,13 +67,9 @@ class GroupActions:
         kind = body.get("kind")
         if kind not in ("broadcast", "leave"):
             raise ValueError("未知群操作")
-        account, watch = self._scope()
+        account, watch, connection = self._scope()
         if body.get("account") != account or tuple(sorted(body.get("watch_groups", []))) != watch:
             raise ValueError("界面和后台的账号/统计群不一致，请保存并重启服务后再预览")
-        live = [ws for ws in self.pipe.ws_conns if not ws.closed]
-        if len(live) != 1:
-            raise ValueError("需要唯一且已连接的目标 QQ 协议连接，当前不能安全操作")
-        connection = live[0]
         members = await self._members(connection, account)
         text = body.get("text", "")
         if kind == "broadcast":
@@ -96,6 +99,7 @@ class GroupActions:
         if kind == "leave":
             preview["message_count"] = self.pipe.store.group_message_count(ids[0])
             preview["history_policy"] = "retain"
+        self._check_scope(preview)
         self.previews = {token: preview}  # 新预览使旧确认失效，不累计可重放的发送草稿。
         return {key: value for key, value in preview.items() if key not in ("connection", "watch")}
 
@@ -109,12 +113,10 @@ class GroupActions:
             raise ValueError("协议端未返回可核对的群成员身份，请检查连接后重试")
 
     async def _validate(self, preview):
-        account, watch = self._scope()
-        if (account, watch) != (preview["account"], preview["watch"]):
-            raise ValueError("账号或统计群已变化，请重新预览")
-        members = await self._members(preview["connection"], account)
-        if self._scope() != (account, watch):
-            raise ValueError("读取群列表期间设置发生变化，请重新预览")
+        # 登录和群列表查询期间可能发生重连，返回后再核对一次预览绑定。
+        self._check_scope(preview)
+        members = await self._members(preview["connection"], preview["account"])
+        self._check_scope(preview)
         # 只核对**本次真正要操作的群**：仍属于当前账号、且群名没变。
         # 界面勾选后接收群是预览名单的子集，这里逐个验证即可，不需要再对整份统计群做全等比较。
         for group in preview["groups"]:
@@ -207,6 +209,7 @@ class GroupActions:
                 gid = group["group_id"]
                 if preview["kind"] == "leave":
                     await self._check_leave_role(gid, preview["account"], preview["connection"])
+                    self._check_scope(preview)  # 角色查询是退群提交前最后一次等待协议应答。
                 if self.stop_wait.is_set():
                     reason = "已停止后续群；本次核对结束后未提交新消息"
                     break  # 用户可能在等待群列表响应期间取消，发送前必须再次检查。

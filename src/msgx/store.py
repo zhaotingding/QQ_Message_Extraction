@@ -295,6 +295,9 @@ class Store(MessageStore, SummaryStore, TopicStore, UsageStore, ImageAnalysisSto
                 self.conn.execute("UPDATE messages SET mentioned_ids=?,reply_to=? WHERE id=?",
                                   (json.dumps(targets), row["reply_to"] or reply, row["id"]))
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_msg_reply ON messages(group_id,msg_id,sender_id)")
+        # 与我相关只需查提及和引用的消息号，避免每次刷新都扫描带正文的整张表。
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_msg_links ON messages(mentioned_ids,reply_to)"
+                          " WHERE mentioned_ids<>'[]' OR reply_to<>''")
         # 高频健康查询只扫描候选项，不随聊天库增长反复扫描全部正文。
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_msg_pending_media ON messages(id) WHERE media_state='pending'")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_msg_vision_failed ON messages(vision_tries)"

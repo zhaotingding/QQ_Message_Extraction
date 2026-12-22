@@ -14,6 +14,33 @@ from msgx.store import Store
 
 
 class MessageListView(unittest.TestCase):
+    def test_related_filters_use_the_active_account_and_ignore_the_hidden_image_filter(self):
+        from msgx.models import Msg
+        with tempfile.TemporaryDirectory() as tmp, contextlib.closing(Store(Path(tmp) / "related.db")) as db:
+            for mid, group, sender, quote in [("1", "11", "100", ""), ("2", "11", "200", "1"),
+                                              ("3", "22", "100", ""), ("4", "22", "200", "3"),
+                                              ("5", "11", "100", "")]:
+                db.insert_message(Msg(group_id=group, msg_id=mid, ts=int(mid), sender_id=sender,
+                                      text=mid, reply_to=quote), bot_uin="100")
+            cfg = {"napcat": {"account": "100"}, "watch": {"groups": []}}
+            ctx = SimpleNamespace(cfg=cfg, service_cfg=cfg, prefs_file=Path(tmp) / "prefs.yaml",
+                                  read_store=lambda _: contextlib.closing(Store(db.db_path, readonly=True)))
+            def read(**opts):
+                args = {"view": "related", "images": True, "limit": 1, **opts}
+                return [r["text"] for r in messages_api.handle(ctx, "messages.recent", args)["related"]]
+
+            for live in (True, False):
+                ctx.service_running = live
+                ctx.cfg = {**cfg, "napcat": {"account": "999"}} if live else cfg
+                self.assertEqual(read(relation="self"), ["5"])
+                self.assertEqual(read(relation="reply"), ["4"])
+                self.assertEqual(read(relation="reply", group_id="11", sender_id="200"), ["2"])
+                self.assertEqual(read(relation="self", sender_id="200"), [])
+                self.assertEqual(read(), ["5"])
+                self.assertEqual(read(view="list", relation="reply"), [])
+                with self.assertRaises(ValueError):
+                    read(relation="undefined")
+
     def test_bridge_remembers_only_an_accepted_broadcast(self):
         import threading
         from unittest.mock import Mock

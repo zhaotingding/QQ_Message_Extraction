@@ -103,6 +103,7 @@ function keywordLabels(row) {
 }
 
 function imageCell(row) {
+  if (!row.has_media && !row.image_id) return '—';
   const state = mediaLabel(row);
   if (!row.image_id) return state;
   const recognition = row.vision_text ? '已识别' :
@@ -231,6 +232,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   let disposed = false;
   let rows = [];
   let relatedRows = [];
+  let relation = saved.relation || 'all';
   let keywordRows = [];
   let activity = {};
   let account = '';
@@ -375,9 +377,23 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     if (tr) activateActivityRow(tr.dataset.key);
   });
 
-  const relatedNote = node('p', null, 'msgx-muted');
+  const relatedBar = node('div', null, 'msgx-related-bar');
+  const relationButtons = node('div', null, 'msgx-relation-filter');
+  relationButtons.setAttribute('role', 'group');
+  relationButtons.setAttribute('aria-label', '关系筛选');
+  for (const [value, label] of [['all', '全部相关'], ['self', '我发出的'], ['reply', '回复我的']]) {
+    const button = control(label, () => {
+      if (relation === value) return;
+      relation = value;
+      changeFilter();
+    });
+    button.dataset.relation = value;
+    relationButtons.append(button);
+  }
+  const relatedNote = node('span', null, 'msgx-muted');
+  relatedBar.append(relationButtons, relatedNote);
   const relatedGrid = grid(['时间', '群', '关系', '发送者', '内容']);
-  relatedView.append(relatedNote, relatedGrid.wrap);
+  relatedView.append(relatedBar, relatedGrid.wrap);
   const keywordNote = node('p', null, 'msgx-muted');
   const ruleEdit = decorateAction(control('配置关键词', editRules), 'settings');
   const previousKeyword = control('上一页', () => {
@@ -448,7 +464,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     }
     if (id === 'activity' || id === 'broadcast' || (listOnly && group.input.value)) initJob();
     if (id === 'activity') renderActivity();
-    if (id === 'related') renderRelated();
+    if (id === 'related') renderRelated(true);
     if (fetch) void refresh(true);
   }
 
@@ -543,7 +559,8 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     selectedId = row.id;
     selectedDetails = row;
     // 更新选中样式时保留正在使用的键盘焦点。
-    for (const element of messageGrid.body.rows) {
+    const currentGrid = activeView === 'related' ? relatedGrid : messageGrid;
+    for (const element of currentGrid.body.rows) {
       element.classList.toggle('msgx-selected-row', element.dataset.key === String(selectedId));
     }
     renderDetails();
@@ -645,12 +662,23 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     }
   }
 
-  function renderRelated() {
-    relatedNote.textContent = account ? `QQ ${account} · 本人发出、被单独 @ 或引用回复` : '尚未确定当前 QQ 账号';
+  function renderRelated(loading = false) {
+    for (const button of relationButtons.children) {
+      button.setAttribute('aria-pressed', String(button.dataset.relation === relation));
+    }
+    relatedNote.textContent = account ? `QQ ${account} · 单独 @ 我和引用回复都归入「回复我的」`
+      : loading ? '' : '尚未确定当前 QQ 账号';
+    if (loading) {
+      relatedRows = [];
+      relatedGrid.wrap.scrollTop = 0;
+      fill(relatedGrid, [], '正在读取相关消息…');
+      return;
+    }
     fill(relatedGrid, relatedRows.map(row => ({
-      id: row.id, cells: [formatTime(row.ts), identityCell('group', row.group_id, groupName(row)), row.relation === 'self' ? '我发出的' : '回复我的',
+      id: row.id, className: row.id === selectedId ? 'msgx-selected-row' : '',
+      cells: [formatTime(row.ts), identityCell('group', row.group_id, groupName(row)), row.relation === 'self' ? '我发出的' : '回复我的',
         identityCell('sender', row.sender_id, row.sender_name), keywordExcerpt(row, () => select(row))],
-    })), '没有与当前 QQ 相关的消息');
+    })), '当前筛选下没有相关消息');
   }
 
   function activateActivityRow(gid) {
@@ -811,6 +839,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     const args = {view: activeView, sender_id: sender?.id || '', limit: take,
       images: filter.input.value === 'images', group_id: pickedGroup,
       activity_group: pickedGroup, activity_days: Number(period.input.value)};
+    if (activeView === 'related') args.relation = relation;
     if (listOnly && pickedGroup && pickedGroup === inspectedGroup) args.member_history = true;
     if (pageCursors.length) args.before = pageCursors.at(-1);
     const key = JSON.stringify(args);
@@ -867,6 +896,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     } catch (error) {
       if (!disposed && token === loadVersion) {
         status.textContent = `刷新失败：${error.message || error}`;
+        if (activeView === 'related' && !relatedRows.length) fill(relatedGrid, [], '读取失败，请点「立即刷新」重试');
         if (activeView === 'activity' && trendCanvas.hidden) trendLabel.textContent = '';
       }
     } finally {
@@ -897,6 +927,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
     backLive.hidden = true;
     renderDetails();
     renderFilters();
+    if (activeView === 'related') renderRelated(true);
     if (activeView === 'activity') renderActivity();
     refresh(true);
   }
@@ -1142,7 +1173,7 @@ export function mount(container, app, { listOnly = false, onSelect } = {}) {
   const timer = setInterval(poll, 3000);
   return () => {
     app.state[stateKey] = {
-      activeView, contextId, selectedId, ascending, keywordOffset,
+      activeView, relation, contextId, selectedId, ascending, keywordOffset,
       filter: filter.input.value, group: group.input.value, groupLabel: group.input.selectedOptions[0]?.text,
       inspectedGroup, sender, auto: auto.input.checked,
       limit: messageLimit, pageCursors, period: period.input.value, draft: compose.value, interval: interval.value, imageBusy,

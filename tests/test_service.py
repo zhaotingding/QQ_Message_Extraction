@@ -129,6 +129,20 @@ def check_service(tmp: Path) -> int:
     check("health 的 groups 计数正确（新库应为 0）", health.get("stats", {}).get("groups") == 0,
           str(health.get("stats")))
 
+    # 即使换了一对空闲端口，第二个进程也不能接管同一个库里的任务。
+    duplicate_cfg = tmp / "duplicate.yaml"
+    duplicate_cfg.write_text(cfg_path.read_text(encoding="utf-8")
+                             .replace(f"ws_port: {ws_port}", "ws_port: 0")
+                             .replace(f"http_port: {http_port}", "http_port: 0"), encoding="utf-8")
+    duplicate_stop = tmp / "duplicate.stop"
+    duplicate_stop.touch()  # 旧版若意外启动，也会只退出这个测试进程。
+    duplicate = subprocess.run(
+        [sys.executable, "-s", "-m", "msgx.main", "-c", str(duplicate_cfg), "run", "--stop-file", str(duplicate_stop)],
+        cwd=PROJ, env=env, capture_output=True, text=True, encoding="utf-8", timeout=20,
+    )
+    check("不同端口的重复服务被明确拒绝", duplicate.returncode == 2 and "消息库" in duplicate.stdout,
+          f"退出码 {duplicate.returncode}")
+
     print("\n=== v0.5.0 界面新增接口契约 ===")
     op0 = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 

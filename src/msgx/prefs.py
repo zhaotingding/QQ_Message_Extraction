@@ -37,7 +37,7 @@ DEFAULTS: dict = {
         "skip_image_only": False,   # 纯图片（无任何文字）
         "skip_forward": False,      # 合并转发
         "skip_record": False,       # 语音
-        "min_text_length": 0,       # 短于此长度的消息不接收（0 = 不过滤）
+        "min_text_length": 0,       # 普通短消息不接收，本人关联短消息仅本地保留（0 = 不过滤）
     },
     # 仅供参考展示，不入库
     "ui": {"last_tab": 0},
@@ -227,8 +227,11 @@ def plain_text(text: str) -> str:
     return _PLACEHOLDER_RE.sub("", text or "").strip()
 
 
-def skip_reason(msg, filters: dict) -> str:
-    """判断消息是否应被丢弃。返回原因字符串；空字符串表示应当接收。
+RELATED_ONLY = "仅保留本人关联消息"
+
+
+def skip_reason(msg, filters: dict, *, related: bool = False) -> str:
+    """返回过滤原因；空字符串表示正常接收，关联短消息只保留本地记录。
 
     msg 是 models.Msg 实例。判定全部基于已归一化的字段，不依赖原始事件。
     """
@@ -238,6 +241,8 @@ def skip_reason(msg, filters: dict) -> str:
         return f"过滤发言人: {QGROUP_MANAGER_NAME}"
     if name in names:
         return f"过滤发言人: {name}"
+    if msg.link_only:
+        return RELATED_ONLY if related else "空消息"
     if not filters:
         return ""
 
@@ -277,6 +282,6 @@ def skip_reason(msg, filters: dict) -> str:
     # 用户只是想过滤「嗯」「好的」这类短回复，却发现所有图片都没了，非常反直觉。
     # 图片和表情各自有专门的开关。
     if minimum > 0 and body and len(body) < minimum:
-        return f"短于 {minimum} 字"
+        return RELATED_ONLY if related else f"短于 {minimum} 字"
 
     return ""

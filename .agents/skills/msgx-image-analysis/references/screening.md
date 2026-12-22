@@ -16,6 +16,16 @@
 - `vision_requested_at` 在真实图片API的本地检查之后、提交之前标记；绿底表示有调用记录，纯OCR/等待不标绿，旧成功语义也可强调。图片none意图在Responses转换中保留；不完整输出不作为成功语义，也不自动追加请求。
 - 相关隔离覆盖：`tests/test_image_rules.py`、`test_image_analysis.py`、`test_automation_gui.py`、`test_realtime_gui.py`与模型测试；本轮证据见本地忽略目录 `data/diagnostics/v1.0.2/`。不把模拟API或规则案例当作真实付费识别准确率。
 
+## 本地 OCR 与线程限制
+
+适用于 2.0.1 后的源码，2026-12-20 核对。后台通过 `asyncio.to_thread` 运行 [MediaWorker](../../../../src/msgx/media.py) 的同步 OCR。媒体信号量还供手动图片理解使用，不能用它控制单个模型内部的计算线程。
+
+- 在新进程首次导入 NumPy 等原生库前核对 `OPENBLAS_NUM_THREADS` 和 `OMP_NUM_THREADS`。应用将上限设为 2，保留更低的正值。日志中的环境值只代表配置，已加载的线程池要独立读回。
+- 当前锁定的 `rapidocr-onnxruntime==1.2.3` 在构造时直接创建会话。每个工作器的首次调用共享初始化结果，不同工作器串行临时替换 `utils.SessionOptions`，只给构建线程应用参数，成功和异常均恢复原构造器。更换引擎后要重新检查其配置入口。
+- 检测、方向分类、识别的实际会话依次位于 `text_detector.infer.session`、`text_cls.infer.session`、`text_recognizer.session.session`。用 `get_session_options()` 验证算子内 2、算子间 1，`session.intra_op.allow_spinning` 和 `session.inter_op.allow_spinning` 均为 `0`。整个服务还包含接收、下载等线程，不能按进程线程总数推断单个会话的上限。
+
+隔离复测以 `cb9d329` 为基线，改动前后分别在继承 8 线程的两个独立进程中识别同一组 5 张 4K 合成图。OpenBLAS 实际线程数从 8 降至 2，进程采样峰值从 19 降至 14，逐图文本一致，CPU 时间与耗时接近。另用 8 个线程同时请求两个工作器首次加载 OCR，6 个真实会话均符合上述配置。复测只覆盖合成负载，桌面冻结是否消失需结合实际调度记录判断。
+
 ## 主题来源与验证边界
 
 2026-10-31只读最近14个按自然日去重的日报和3份周报；权重只由日报命中天数计算，周报复用日报，只用于复核。基础分为`16+min(16,2×命中日报天数)`。来源、命中天数及选择说明在本地忽略目录`data/diagnostics/v1.0.1/关键词选择.md`；只将可共享主题/规则入库，不提交私人报告或原文。

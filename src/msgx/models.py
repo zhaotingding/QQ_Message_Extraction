@@ -26,6 +26,7 @@ class Msg:
     vision_text: str = ""
     media_hash: str = ""
     raw: dict = field(default_factory=dict)
+    link_only: bool = False  # 只有协议提及或引用，没有正文和附件。
 
     @property
     def fingerprint(self) -> str:
@@ -96,8 +97,8 @@ def message_links(event: dict) -> tuple[list[str], str]:
         data = seg.get("data") or {}
         if seg.get("type") == "at" and str(data.get("qq", "")).isdigit():
             targets.add(str(data["qq"]))
-        if seg.get("type") == "reply" and not reply:
-            reply = str(data.get("id", ""))
+        if seg.get("type") == "reply" and not reply and data.get("id") is not None:
+            reply = str(data["id"]).strip()
     return sorted(targets), reply
 
 
@@ -178,17 +179,22 @@ def parse_onebot_event(event: dict, self_id: str, at_ids: set | None = None) -> 
     text = "".join(text_parts).strip()
     raw_msg = event.get("raw_message") or ""
 
-    _, reply_to = message_links(event)
+    targets, reply_to = message_links(event)
 
+    sender_id = str(event.get("user_id", ""))
     sender = event.get("sender") or {}
     sender_name = (
         sender.get("card")
         or sender.get("nickname")
-        or str(event.get("user_id", ""))
+        or sender_id
     )
 
-    if not text and not images and not files:
-        return None
+    link_only = not text and not images and not files
+    if link_only:
+        if not reply_to and not at_me and not (targets and sender_id == str(self_id)):
+            return None
+        # 仅提及或引用也可能是本人关联消息，由入库层核对账号和被引用的原文。
+        text = "[引用回复]" if reply_to else "[仅 @]"
 
     if images and not text.replace("[图片]", "").strip():
         msg_type = "image"
@@ -201,7 +207,7 @@ def parse_onebot_event(event: dict, self_id: str, at_ids: set | None = None) -> 
         msg_id=str(event.get("message_id", "")),
         group_id=str(event.get("group_id", "")),
         group_name="",
-        sender_id=str(event.get("user_id", "")),
+        sender_id=sender_id,
         sender_name=sender_name,
         ts=int(event.get("time") or time.time()),
         msg_type=msg_type,
@@ -212,6 +218,7 @@ def parse_onebot_event(event: dict, self_id: str, at_ids: set | None = None) -> 
         at_all=mentions_all(event),
         reply_to=reply_to,
         raw=event,
+        link_only=link_only,
     )
 
 

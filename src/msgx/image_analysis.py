@@ -24,7 +24,6 @@ class ImageAnalysis:
     def __init__(self, media):
         self.media = media
         self.store = media.store
-        self.store.recover_auto_images()
         self.status = {"state": "idle", "message": "本地初筛待处理；自动上传默认关闭"}
 
     def options(self) -> tuple[dict, dict]:

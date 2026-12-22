@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -31,6 +32,18 @@ class MessageStore:
     def has_receipt(self, account: str, group_id: str, msg_id: str) -> bool:
         return self.conn.execute("SELECT 1 FROM message_receipts WHERE account=? AND group_id=? AND msg_id=?",
                                  (account, group_id, msg_id)).fetchone() is not None
+
+    def is_related_message(self, msg: Msg, account: str) -> bool:
+        """按接收账号判断本人关联。引用可指向已过滤的图片，但必须是同群此前的本人消息。"""
+        if not account or msg.at_all:
+            return False
+        if msg.sender_id == account or msg.at_me:
+            return True
+        return bool(msg.reply_to) and self.conn.execute(
+            "SELECT 1 FROM messages INDEXED BY idx_msg_reply"
+            " WHERE group_id=? AND msg_id=? AND sender_id=? AND ts<=? LIMIT 1",
+            (msg.group_id, msg.reply_to, account, msg.ts),
+        ).fetchone() is not None
 
     def upsert_group(self, group_id: str, name: str = "", bot_uin: str = "") -> None:
         """登记/更新一个群。``bot_uin`` 是它的属主账号，留空 = 不动已有属主。
@@ -220,7 +233,8 @@ class MessageStore:
         mid = len(vals) // 2
         return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) // 2
 
-    def insert_message(self, m: Msg, group_name: str = "", bot_uin: str = "", *, filtered: bool = False) -> int | None:
+    def insert_message(self, m: Msg, group_name: str = "", bot_uin: str = "", *, filtered: bool = False,
+                       local_only: bool = False) -> int | None:
         """返回自增 id；重复消息返回 None。"""
         with self.conn:
             if self.has_receipt(bot_uin, m.group_id, m.msg_id):
@@ -272,8 +286,13 @@ class MessageStore:
             self.conn.execute("INSERT INTO message_receipts VALUES(?,?,?,?)",
                               (bot_uin, m.group_id, m.msg_id, cur.lastrowid))
             for index, url in enumerate(m.image_urls):
-                self.conn.execute("INSERT INTO message_images(message_row,image_index,image_url,include_vision) VALUES(?,?,?,0)",
-                                  (cur.lastrowid, index, str(url)))
+                # 因本人关联额外保留的短图文允许本地 OCR 和手动识别，不自动上传。
+                self.conn.execute(
+                    "INSERT INTO message_images(message_row,image_index,image_url,include_vision,screen_state,screen_reason)"
+                    " VALUES(?,?,?,0,?,?)",
+                    (cur.lastrowid, index, str(url), "blocked" if local_only else "pending",
+                     "关联短消息仅在本地保留" if local_only else ""),
+                )
             # 无条件注册群：群名可能暂时为空（待配置补全），但群必须出现在 groups 表里，
             # 否则摘要调度遍历 group_names() 时看不到这个群。upsert_group 内部已保护空名不覆盖已有名字。
             #
@@ -465,8 +484,32 @@ class MessageStore:
     def recent_messages(self, limit: int = 60, images_only: bool = False, group_id: str = "",
                         account: str = "", related_only: bool = False,
                         keyword_rules: tuple | None = None, offset: int = 0, row_ids=None, sender_id: str = "",
-                        before: tuple[float, int] | None = None, received_by: str = "") -> list:
+                        before: tuple[float, int] | None = None, received_by: str = "",
+                        relation: str = "all") -> list:
         """最近入库的消息（倒序）。带群名与图片处理状态，供界面直接展示。"""
+        if relation not in ("all", "self", "reply"):
+            raise ValueError("未知的本人消息关系")
+        relation_sql, relation_params = "", ()
+        if related_only or relation != "all":
+            if not account:
+                return []
+            # 先限定关系再分页。本人发言直接复用发送者索引，不能覆盖用户选中的其他发送者。
+            if relation == "self":
+                if sender_id and sender_id != account:
+                    return []
+                sender_id = account
+                relation_sql = " AND m.at_all=0"
+            else:
+                # 从稀疏索引取候选行号，外层 relation 再精确核对账号、同群原文与时间。
+                # 只读打开尚未建索引的旧库时同一查询也能工作。
+                include_self = " UNION ALL SELECT id FROM messages WHERE sender_id=?" if relation == "all" else ""
+                relation_sql = (
+                    " AND m.id IN (SELECT id FROM messages WHERE (mentioned_ids<>'[]' OR reply_to<>'')"
+                    " AND (instr(mentioned_ids,?)>0 OR reply_to IN (SELECT msg_id FROM messages WHERE sender_id=?))"
+                    + include_self + ")"
+                    + (" AND relation='reply'" if relation == "reply" else " AND m.at_all=0 AND relation<>''")
+                )
+                relation_params = (json.dumps(account), account) + ((account,) if include_self else ())
         keyword_sql = ""
         if keyword_rules is not None:
             if not keyword_rules:
@@ -506,11 +549,11 @@ class MessageStore:
                 " COALESCE(g.name, '') AS group_name"
                 " FROM messages m LEFT JOIN groups g ON g.id = m.group_id"
                 " WHERE (?=0 OR EXISTS (SELECT 1 FROM message_images i WHERE i.message_row=m.id))"
-                " AND (?=0 OR (relation<>'' AND m.at_all=0))"
-                f" AND {sender_sql}"
+                f"{relation_sql} AND {sender_sql}"
                 + identity_sql + keyword_sql + id_sql + page_sql + receipt_sql + " ORDER BY m.ts DESC, m.id DESC LIMIT ? OFFSET ?",
                 (account, account, account, account, account, int(images_only),
-                 int(related_only), *sender_params, *identities, *id_params, *(before or ()), *((received_by, received_by) if received_by else ()), limit, offset),
+                 *relation_params, *sender_params, *identities, *id_params, *(before or ()),
+                 *((received_by, received_by) if received_by else ()), limit, offset),
             )
         )
         if not rows:
@@ -677,14 +720,19 @@ class MessageStore:
             )
         return list(self.conn.execute("SELECT * FROM alerts ORDER BY created_at DESC LIMIT ?", (limit,)))
 
-    def prune(self, keep_days_raw: int, keep_days_media: int) -> dict:
+    def prune(self, keep_days_raw: int, keep_days_media: int, *, media_dir: Path | None = None) -> dict:
         count, paths = self.prune_records(keep_days_raw, keep_days_media)
-        return {"messages_deleted": count, "media_files_deleted": self.remove_expired_files(paths)}
+        # 服务和命令行传入实际媒体目录，单独使用 Store 时限定在库所在目录内。
+        removed = self.remove_expired_files(paths, media_dir or self.db_path.parent)
+        return {"messages_deleted": count, "media_files_deleted": removed}
 
     def prune_records(self, keep_days_raw: int, keep_days_media: int):
+        # 先校验两个期限再写库，避免负数或被 int() 截为零的小数误清整库。
+        if any(not str(days).strip().isdecimal() for days in (keep_days_raw, keep_days_media)):
+            raise ValueError("消息和图片的保留天数必须是非负整数")
         now = int(time.time())
-        raw_cut = now - keep_days_raw * 86400
-        media_cut = now - keep_days_media * 86400
+        raw_cut = now - int(keep_days_raw) * 86400
+        media_cut = now - int(keep_days_media) * 86400
         with self.conn:
             paths = {r[0] for r in self.conn.execute(
                 "SELECT media_path FROM messages WHERE media_path<>'' AND ts<?", (max(raw_cut, media_cut),))}
@@ -692,23 +740,42 @@ class MessageStore:
                 "SELECT i.media_path FROM message_images i JOIN messages m ON m.id=i.message_row"
                 " WHERE i.media_path<>'' AND m.ts<?", (max(raw_cut, media_cut),)))
             c1 = self.conn.execute("DELETE FROM messages WHERE ts < ? AND media_state<>'pending'", (raw_cut,))
+            # 按父行索引清掉本次及旧版遗留的孤立接收记录，保留仍有正文的全部接收账号。
+            self.conn.execute("DELETE FROM message_receipts INDEXED BY idx_receipt_message"
+                              " WHERE message_row NOT IN (SELECT id FROM messages)")
             self.conn.execute("DELETE FROM message_images WHERE NOT EXISTS"
                               " (SELECT 1 FROM messages WHERE messages.id=message_images.message_row)")
-            self.conn.execute("UPDATE messages SET media_path='' WHERE ts<?", (media_cut,))
-            self.conn.execute("UPDATE message_images SET media_path='' WHERE message_row IN"
+            self.conn.execute("UPDATE messages SET media_path='' WHERE media_path<>'' AND ts<?", (media_cut,))
+            self.conn.execute("UPDATE message_images SET media_path='' WHERE media_path<>'' AND message_row IN"
                               " (SELECT id FROM messages WHERE ts<?)", (media_cut,))
+            if not paths:
+                return c1.rowcount, set()
             retained = {r[0] for r in self.conn.execute("SELECT media_path FROM messages WHERE media_path<>''")}
             retained.update(r[0] for r in self.conn.execute(
                 "SELECT media_path FROM message_images WHERE media_path<>''"))
-        return c1.rowcount, paths - retained
+
+        # Windows 上盘符大小写、分隔符和「.」写法不同也可能引用同一张图。
+        def path_key(value):
+            return os.path.normcase(os.path.normpath(value))
+
+        retained_keys = {path_key(path) for path in retained}
+        return c1.rowcount, {path for path in paths if path_key(path) not in retained_keys}
 
     @staticmethod
-    def remove_expired_files(paths):
+    def remove_expired_files(paths, media_dir: Path):
+        # 数据库副本可能带着原资料根的绝对路径。先检查路径归属，再排除指向目录外的链接。
+        root = Path(media_dir).absolute()
+        resolved_root = root.resolve()
         removed = 0
         for path in paths:
             try:
-                Path(path).unlink(missing_ok=True)
+                candidate = Path(path)
+                if not candidate.is_relative_to(root) or not candidate.resolve().is_relative_to(resolved_root):
+                    continue
+                candidate.unlink()
                 removed += 1
+            except FileNotFoundError:
+                continue
             except OSError as exc:
                 logging.getLogger(__name__).warning("清理过期媒体失败 %s：%s", path, exc)
         return removed

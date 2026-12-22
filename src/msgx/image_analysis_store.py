@@ -60,7 +60,7 @@ class ImageAnalysisStore:
         ordering = "m.ts DESC,m.id DESC" if after_seconds > 60 else "ABS(m.ts-?),m.id"
         rows = self.conn.execute(
             "SELECT m.id,m.ts,m.text FROM messages m WHERE m.group_id=? AND m.ts BETWEEN ? AND ?"
-            " AND (m.id=? OR m.has_media=0) AND " + sender_sql +
+            " AND (m.id=? OR (m.has_media=0 AND m.media_state<>'filtered')) AND " + sender_sql +
             " AND (?='' OR EXISTS(SELECT 1 FROM message_receipts r WHERE r.message_row=m.id AND r.account=?))"
             " ORDER BY " + ordering + " LIMIT ?",
             (parent["group_id"], parent["ts"]-180, parent["ts"]+after_seconds, message_row, *sender_params,

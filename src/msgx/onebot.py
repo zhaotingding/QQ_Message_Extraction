@@ -74,8 +74,9 @@ async def _http_report(request: web.Request) -> web.Response:
     target = str((request.app["cfg"].get("napcat") or {}).get("account") or "")
     if target and str(event.get("self_id") or "") != target:
         return web.json_response({"error": "非目标 QQ 账号"}, status=403)
-    if await request.app["pipe"].submit(event):
-        request.app["pipe"].note_protocol_message(event)
+    if not await request.app["pipe"].submit(event):
+        return web.json_response({"status": "failed", "retcode": 503, "message": "接收队列暂不可用，事件未入队"}, status=503)
+    request.app["pipe"].note_protocol_message(event)
     return web.json_response({"status": "ok", "retcode": 0})
 
 
@@ -124,7 +125,7 @@ async def _ws(request: web.Request) -> web.WebSocketResponse:
                 # 它是对我们 call_action 的应答，必须先于事件处理拦截，否则
                 # 会被当成消息提交、然后被「非群消息」静默丢弃。
                 if "echo" in event and "post_type" not in event:
-                    pipe.resolve_action(event)
+                    pipe.resolve_action(ws, event)
                     continue
                 if event.get("post_type") == "meta_event":
                     status = event.get("status")
@@ -141,7 +142,7 @@ async def _ws(request: web.Request) -> web.WebSocketResponse:
                     pipe.note_ws_online(ws, True)
                 if await pipe.submit(event):
                     pipe.note_protocol_message(event)
-                accepted += 1
+                    accepted += 1
             elif raw.type == WSMsgType.ERROR:
                 log.warning("WS 错误: %s", ws.exception())
                 break

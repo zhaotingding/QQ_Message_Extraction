@@ -384,6 +384,7 @@ export function mount(container, app) {
   }
   sender.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); addSender(); } };
   const filters = section('过滤消息与发送者', row(...filterChecks), field('消息字数下限（0 不限制）', minLength),
+    explain('低于字数下限时，我发出的、单独 @ 我或引用我的消息仍保留在本地，默认不纳入摘要。'),
     row(sender, button('添加发言人', async () => addSender()),
       button('移除选中项', async () => { for (const option of [...senderList.selectedOptions]) option.remove(); })), senderList,
     explain('按完整名称匹配，Q群管家同时匹配已知账号。保存后重启消息服务。'));

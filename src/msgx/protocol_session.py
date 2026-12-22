@@ -53,6 +53,10 @@ class ProtocolSession:
         self.ws_conns.discard(ws)
         self.ws_online.pop(ws, None)
         self.ws_addresses.pop(ws, None)
+        # 断线只结束这条连接上尚未收到回执的调用，已提交动作保留为结果未知。
+        for (connection, _), pending in self._action_futs.items():
+            if connection is ws and not pending.done():
+                pending.set_result(None)
         self.ws_peers.clear()
         self.ws_peers.update(addr for conn, addr in self.ws_addresses.items() if not conn.closed)
         reason = "服务主动停止" if self._closing_ws or self._stop.is_set() else "连接关闭"
@@ -81,10 +85,10 @@ class ProtocolSession:
         self._group_refresh_tasks = set()
         self.activity_revision = 0
 
-    def resolve_action(self, resp: dict) -> None:
-        """WS 接入层收到 API 响应（带 echo、无 post_type）时转交到这里。"""
+    def resolve_action(self, connection, resp: dict) -> None:
+        """回执的连接与 echo 必须同时匹配，重连期间其它连接不能代答。"""
         echo = str(resp.get("echo") or "")
-        fut = self._action_futs.pop(echo, None)
+        fut = self._action_futs.pop((connection, echo), None)
         if fut is not None and not fut.done():
             fut.set_result(resp)
 
@@ -100,12 +104,15 @@ class ProtocolSession:
         self._echo_seq += 1
         echo = f"msgx-{self._echo_seq}"
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._action_futs[echo] = fut
+        key = (selected, echo)
+        self._action_futs[key] = fut
         try:
             await selected.send_str(json.dumps({"action": action, "params": params or {}, "echo": echo}))
             resp = await asyncio.wait_for(fut, timeout)
         finally:
-            self._action_futs.pop(echo, None)
+            self._action_futs.pop(key, None)
+        if resp is None:
+            raise RuntimeError(f"{action} 的协议连接已断开，结果未知，请核对后再操作")
         if not isinstance(resp, dict) or not isinstance(resp.get("retcode"), int):
             raise RuntimeError(f"{action} 未返回有效结果")
         if resp.get("status") == "async" or resp["retcode"] == 1:

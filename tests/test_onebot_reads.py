@@ -2,6 +2,7 @@
 import asyncio
 import copy
 from pathlib import Path
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -13,6 +14,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from msgx.config import DEFAULTS
+from msgx.main import cmd_inject, cmd_run
+from msgx.models import Msg
 from msgx.onebot import _local_authorized, _read_store
 from msgx.pipeline import Pipeline
 from msgx.store import Store
@@ -91,6 +94,67 @@ class ReadOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cancelled.is_set())
         self.assertTrue(all(task.done() for task in tasks))
         self.assertFalse(pipe._group_refresh_tasks)
+
+    def _receiver_config(self):
+        cfg = copy.deepcopy(DEFAULTS)
+        cfg["app"].update(db_path=str(self.path), media_dir=str(self.path.parent / "media"),
+                          report_dir=str(self.path.parent / "reports"))
+        cfg["llm"]["enabled"] = False
+        cfg["watchdog"]["enabled"] = False
+        cfg["napcat"]["dir"] = str(self.path.parent / "offline")
+        cfg["onebot"].update(host="127.0.0.1", ws_port=0, http_port=0)
+        return cfg
+
+    async def test_only_a_successfully_started_receiver_recovers_interrupted_work(self):
+        cfg = self._receiver_config()
+        self.store.start_topic("rag", "RAG", {"batch": {}})
+        self.store.save_group_job({"kind": "broadcast", "id": "job", "created_at": 1, "state": "running",
+                                   "groups": [{"group_id": "11", "state": "sending"}]})
+        row = self.store.insert_message(Msg(group_id="11", msg_id="1", ts=1, image_urls=["fixture"]))
+        with self.store.conn:
+            self.store.conn.execute("UPDATE message_images SET media_state='done',auto_state='running' WHERE message_row=?", (row,))
+
+        def states():
+            image = self.store.conn.execute("SELECT auto_state FROM message_images WHERE message_row=?", (row,)).fetchone()
+            return self.store.topic_work("rag")["state"], self.store.group_job("job")["groups"][0]["state"], image[0]
+
+        running = ("running", "sending", "running")
+        with patch("msgx.pipeline.api_key", return_value=""):
+            with self.subTest(entry="离线命令"):
+                await cmd_inject(cfg, "[]")
+                self.assertEqual(states(), running)
+            # 第一端口可用、第二端口冲突，也不能提前接管在途任务。
+            with socket.create_server(("127.0.0.1", 0)) as occupied, self.subTest(entry="端口冲突"):
+                cfg["onebot"]["http_port"] = occupied.getsockname()[1]
+                with self.assertRaises(SystemExit) as error:
+                    await cmd_run(cfg)
+                self.assertEqual(error.exception.code, 2)
+                self.assertEqual(states(), running)
+                self.assertIsNone(self.store.auto_daily_start())
+            cfg["onebot"]["http_port"] = 0
+            stop = self.path.with_suffix(".stop")
+            stop.touch()
+            await cmd_run(cfg, str(stop))
+            self.assertEqual(states(), ("interrupted", "unknown", "unknown"))
+
+    async def test_shutdown_drains_accepted_messages_through_the_normal_filters(self):
+        cfg = self._receiver_config()
+        cfg["napcat"]["account"] = "100"
+        with patch("msgx.pipeline.api_key", return_value=""):
+            pipe = Pipeline(cfg)
+        event = {"post_type": "message", "message_type": "group", "self_id": 100,
+                 "group_id": 11, "user_id": 22, "time": 123, "message": "正常消息"}
+        try:
+            await pipe.start()
+            # 与停止按钮紧邻的一批消息，包含一次重复上报和其它账号的事件。
+            for mid in (1, 2, 2, 3):
+                self.assertTrue(await pipe.submit(dict(event, message_id=mid)))
+            self.assertTrue(await pipe.submit(dict(event, self_id=200, message_id=4)))
+        finally:
+            await asyncio.wait_for(pipe.stop(), timeout=3)
+        self.assertEqual([r["msg_id"] for r in self.store.conn.execute("SELECT msg_id FROM messages ORDER BY id")],
+                         ["1", "2", "3"])
+        self.assertFalse(await pipe.submit(dict(event, message_id=5)))
 
     def test_shared_config_has_no_machine_napcat_path_or_misplaced_keys(self):
         cfg = yaml_config.read(Path(__file__).resolve().parents[1] / "config.yaml")
