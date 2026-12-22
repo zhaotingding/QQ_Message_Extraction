@@ -1,6 +1,6 @@
 ---
 name: msgx-windows-release
-description: 修改或验证 msgx 的 Windows 源码启动、轻量 EXE、在线安装、可选 QQ 组件、签名更新、发布附件或进程图标时使用。扫码后的接收状态由桌面技能负责。
+description: 处理 msgx 的 PR 合并后开发分支维护，或修改和验证 Windows 源码启动、轻量 EXE、在线安装、可选 QQ 组件、签名更新、发布附件和进程图标时使用。扫码后的接收状态由桌面技能负责。
 ---
 
 # Windows安装与发布
@@ -11,6 +11,7 @@ description: 修改或验证 msgx 的 Windows 源码启动、轻量 EXE、在线
 
 | 任务 | 当前归属与验收 |
 |---|---|
+| PR 合并后维护开发分支 | 读取[回合并与历史验收](references/windows.md#合并后保留开发历史)。包括负责人在网页手动合并的情况。核对主线汇总提交、开发分支逐次提交和实际文件差异。 |
 | 开发源码或轻量 EXE | 项目 Conda、`desktop/` 与 `tools/build_launcher.py`；检查实际解释器和源码入口 |
 | 面向使用者的安装、卸载、迁移或应用更新 | `installer/`；随包运行时、独立资料根、安装登记与更新重启分别核对 |
 | 首次下载入口或 QQ 组件补装 | 核对 `Setup.exe` 对主程序的固定摘要，以及组件的选择、缓存、校验和替换次序。见[在线安装与组件](references/windows.md#在线安装与可选组件)。 |

@@ -2,6 +2,17 @@
 
 适用：Windows 安装版、源码版与本地轻量启动器。证据路径相对仓库根目录，本地 `data/` 记录不随 Git 分发。历史验收与性能仅描述各日期和对应测量条件。
 
+## 合并后保留开发历史
+
+项目长期复用 `zhaoting.ding`。每个 PR 通过 Squash 在 `main` 留下一个汇总提交。开发分支保留原始小提交和回合并记录，两条分支的提交号可以不同。
+
+1. **核对现场。** 获取最新远程引用，核对 PR 已合并、合并提交属于 `origin/main`。记录原开发头，检查工作区、暂存区、贮藏和远程是否有新增工作。只快进本地 `main`。若分支分叉、存在冲突或待处理工作，先核实归属，保护后续提交。
+2. **从开发分支回合并。** 在 `zhaoting.ding` 上检查 `git merge-base --is-ancestor main HEAD`。若已包含主线，跳过重复合并。否则确认方向后执行 `git merge --no-ff main`，保留原开发头为第一父提交。禁止为追求相同提交号重置、压缩或强推开发分支。授权后用 `git push origin zhaoting.ding` 普通推送，若被拒绝先查明远程变化。
+3. **分别验证历史和内容。** 用 `git merge-base --is-ancestor <原开发头> zhaoting.ding` 和 `git merge-base --is-ancestor main zhaoting.ding` 验证两条历史都可追溯。用 `git log --first-parent zhaoting.ding` 查看开发明细，`git log --first-parent main` 查看版本主线。推送后核对本地与远程各自同名分支一致。
+4. **按实际差异复核 PR。** Squash 会保留不同的提交身份，开发分支领先数量可能包含已发布的小提交。用 `git diff --stat origin/main...zhaoting.ding` 核对下一次 PR 的文件范围。没有后续改动时文件差异应为空，有新工作时只应出现预期内容。
+
+2026-12-22，PR #10 回合并验证：开发头 `3d063fb` 与主线 `29965d4` 的文件树一致。回合并提交 `e4d3704` 保留两个父提交及原有 83 条开发分支独有提交。以上提交号只供追溯。
+
 ## 安装版与公开更新
 
 ### 在线安装与可选组件
