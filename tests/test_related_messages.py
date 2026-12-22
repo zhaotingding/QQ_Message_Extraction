@@ -4,9 +4,10 @@ import copy
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from msgx.models import parse_onebot_event, message_links
 from msgx.store import Store
@@ -61,6 +62,101 @@ class RelatedTests(unittest.IsolatedAsyncioTestCase):
             {"type":"at","data":{"qq":"all"}}, {"type":"reply","data":{"id":12}}]})
         self.assertEqual((targets, reply), (["100"], "12"))
 
+    async def test_short_personal_messages_survive_length_filter_but_stay_out_of_reports(self):
+        cfg = copy.deepcopy(DEFAULTS)
+        root = Path(self.temp.name)
+        cfg["app"].update(db_path=str(root / "ingest.db"), media_dir=str(root / "media"),
+                          report_dir=str(root / "reports"))
+        cfg["filters"].update(min_text_length=9, skip_image_only=True, skip_face_only=True,
+                              skip_record=True, blocked_senders=["已屏蔽"])
+        cfg["napcat"]["account"] = "100"
+        cfg["watch"]["groups"] = ["1", "2"]
+        with patch("msgx.pipeline.api_key", return_value=""):
+            pipe = Pipeline(cfg)
+        self.addAsyncCleanup(pipe.stop)
+
+        async def send(mid, message, sender=200, group=1, account=100, name="群友"):
+            return await pipe.handle_event({
+                "post_type": "message_sent" if sender == account else "message", "message_type": "group",
+                "self_id": account, "user_id": sender, "group_id": group, "message_id": mid,
+                "time": 1000 + mid, "sender": {"nickname": name}, "message": message,
+            })
+
+        # 复现对一张已按类型过滤的本人图片同时引用和点名。两条关系只对应一条消息。
+        original = await send(1, [{"type": "image", "data": {"url": "fixture:original"}}], sender=100)
+        self.assertTrue(original["filtered"])
+        reply = [{"type": "reply", "data": {"id": 1}}, {"type": "at", "data": {"qq": "100"}},
+                 {"type": "text", "data": {"text": "  这是啥软件"}}]
+        incoming = await send(2, reply)
+        self.assertTrue(incoming["ok"], incoming)
+        self.assertTrue((await send(2, reply))["duplicate"])
+        self.assertEqual(pipe.store.get_message(incoming["row_id"])["text"], "这是啥软件")
+        for mid, contents, sender in (
+            (3, "是的", 100), (4, "[CQ:reply,id=3]收到", 200), (5, "[CQ:at,qq=100]好的", 201),
+            (6, [reply[1]], 201), (7, "[CQ:at,qq=100]", 202), (8, "[CQ:reply,id=1]", 202),
+        ):
+            with self.subTest(mid=mid):
+                result = await send(mid, contents, sender)
+                self.assertTrue(result["ok"], result)
+                self.assertTrue(pipe.store.get_message(result["row_id"])["text"].strip())
+        self.assertEqual(pipe.store.count_messages_window(1000, 1100), 0)
+        self.assertEqual(pipe.store.messages_between_all(999, 1099), [])
+        for mid, contents, options in (
+            (9, "好的", {}), (10, "[CQ:at,qq=999]收到", {}), (11, "[CQ:reply,id=1]收到", {"group": 2}),
+            (12, "[CQ:reply,id=999]好的", {}), (13, "[CQ:at,qq=all][CQ:at,qq=100]通知", {}),
+            (14, reply, {"name": "已屏蔽"}), (15, reply, {"account": 999}), (16, reply, {"group": 99}),
+            (17, "@100 好的", {}), (18, "[CQ:reply,id=2]你好", {}), (19, "[CQ:at,qq=100][CQ:record,file=test]", {}),
+        ):
+            with self.subTest(mid=mid):
+                self.assertFalse((await send(mid, contents, **options))["ok"])
+        self.assertEqual(pipe.store.group_message_count("1"), 8)
+        rows = pipe.store.recent_messages(account="100", related_only=True)
+        self.assertEqual([r["relation"] for r in rows], ["reply"] * 5 + ["self", "reply", "self"])
+        self.assertTrue((await send(20, "[CQ:at,qq=100]123456789"))["ok"])
+        mixed = await send(21, [reply[1], {"type": "text", "data": {"text": "看图"}},
+                                {"type": "image", "data": {"url": "fixture:short"}}])
+        self.assertTrue(mixed["filtered"])
+        image = pipe.store.recent_messages(1, account="100", relation="reply")[0]["images"][0]
+        self.assertEqual(image["message_row"], mixed["row_id"])
+        pipe.store.set_image_result(image["id"], media_path="fixture.png", media_state="done", ocr_text="测试图")
+        self.assertEqual(pipe.store.get_image(image["id"])["screen_state"], "blocked")
+        self.assertEqual(pipe.store.screening_images(), [])
+        context = pipe.store.image_context(original["row_id"], after_seconds=900)
+        self.assertIn("123456789", context)
+        self.assertNotIn("这是啥软件", context)
+        self.assertNotIn("看图", context)
+        self.assertEqual(pipe.store.count_messages_window(1000, 1100), 1)
+        activity = pipe.store.group_activity(now=datetime.fromtimestamp(1021, timezone.utc), account="100")
+        self.assertEqual(sum(group["count"] for group in activity["groups"]), 1)
+        self.assertEqual(pipe.store.conn.execute("SELECT COUNT(*) FROM api_calls").fetchone()[0], 0)
+        pipe.cfg["filters"]["min_text_length"] = 0
+        self.assertTrue((await send(22, "[CQ:at,qq=100]"))["filtered"])
+        self.assertFalse((await send(23, "[CQ:at,qq=999]"))["ok"])
+        self.assertFalse((await send(24, ""))["ok"])
+        self.assertTrue((await send(25, "[CQ:at,qq=999]", sender=100))["filtered"])
+        self.assertFalse((await send(26, [{"type": "reply", "data": {"id": None}}], sender=100))["ok"])
+
+    async def test_relation_filter_combines_with_group_sender_and_limit(self):
+        own = self.add(sender="100", ident="original")
+        answer = self.add(sender="200", segments="[CQ:reply,id=original][CQ:at,qq=100]引用")
+        mention = self.add(sender="201", segments="[CQ:at,qq=100]问我")
+        self.add(sender="200", group="2", segments="[CQ:at,qq=100]其它群")
+        for _ in range(6):
+            self.add(sender="100")
+        self.add(sender="100", segments="[CQ:at,qq=all]通知")
+        self.add(sender="200", segments="[CQ:at,qq=all][CQ:at,qq=100]通知")
+        args = dict(account="100", related_only=True, group_id="1", limit=2)
+        result = self.store.recent_messages(**args, relation="reply")
+        self.assertEqual([r["id"] for r in result], [mention, answer])
+        self.assertEqual([r["id"] for r in self.store.recent_messages(**args, relation="reply", sender_id="200")], [answer])
+        self.assertEqual(self.store.recent_messages(**args, relation="self", sender_id="200"), [])
+        self.assertTrue(all(r["relation"] == "self" for r in self.store.recent_messages(**args, relation="self")))
+        self.assertEqual(self.store.recent_messages(**args, relation="all"), self.store.recent_messages(**args))
+        self.assertEqual(self.store.recent_messages(1, account="", related_only=True, relation="reply"), [])
+        with self.assertRaises(ValueError):
+            self.store.recent_messages(**args, relation="other")
+        self.assertEqual(self.store.recent_messages(**args, relation="self", offset=6)[0]["id"], own)
+
     def test_sparse_related_messages_in_large_group_have_bounded_query_work(self):
         own = self.add(sender="100", ident="original")
         reply = self.add(segments="[CQ:reply,id=original]引用回答")
@@ -73,11 +169,12 @@ class RelatedTests(unittest.IsolatedAsyncioTestCase):
         def budget():
             nonlocal steps
             steps += 10000
-            return steps > 20000000
+            return steps > 1000000
         self.store.conn.set_progress_handler(budget, 10000)
         try:
             rows = self.store.recent_messages(200, account="100", related_only=True)
             self.assertEqual([r["id"] for r in rows], [reply, own])
+            self.assertEqual([r["id"] for r in self.store.recent_messages(account="100", relation="reply")], [reply])
         finally:
             self.store.conn.set_progress_handler(None, 0)
 
@@ -109,6 +206,7 @@ class RelatedTests(unittest.IsolatedAsyncioTestCase):
                      "user_id":"200", "time":1, "message":"[CQ:at,qq=100]历史"}
             old.insert_message(parse_onebot_event(event, "999"), bot_uin="999")
             before = old.conn.execute("SELECT id,text FROM messages").fetchall()
+            old.conn.execute("DROP INDEX idx_msg_links")
             old.conn.execute("ALTER TABLE messages DROP COLUMN mentioned_ids")
             old.conn.commit()
             old.close()

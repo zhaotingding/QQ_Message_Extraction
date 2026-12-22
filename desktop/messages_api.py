@@ -74,8 +74,9 @@ def _recent(ctx, payload):
                     fetch_limit = limit + 1 if view == "list" else limit
                     received_by = account if group and (group in departed or payload.get("member_history") is True) else ""
                     rows = store.recent_messages(
-                        fetch_limit, images_only=images_only, group_id=group, sender_id=sender,
-                        account=account, related_only=view == "related", before=before, received_by=received_by)
+                        fetch_limit, images_only=images_only and view == "list", group_id=group, sender_id=sender,
+                        account=account, related_only=view == "related", before=before, received_by=received_by,
+                        relation=payload.get("relation", "all") if view == "related" else "all")
                     if len(rows) > limit:
                         last = rows[limit - 1]
                         data["next_cursor"] = {"ts": last["ts"], "id": last["id"]}

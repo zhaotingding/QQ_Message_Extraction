@@ -70,6 +70,7 @@ async function run() {
   await fs.writeFile(path.join(isolated, 'config.yaml'), [
     'onebot:', '  host: 127.0.0.1', '  ws_port: ' + ws, '  http_port: ' + http,
     'llm:', '  enabled: false', 'billing:', '  platform_enabled: false',
+    ...(process.argv.includes('--groups-only') ? [] : ['filters:', '  min_text_length: 9']),
     'watchdog:', '  enabled: false', 'napcat:', '  account: "100001"', '  dir: isolated-napcat',
     'api:', '  provider: "Electron fixture"', '  base_url: https://electron-fixture.invalid/v1',
     '  model: fixture-model'
@@ -406,7 +407,7 @@ async function run() {
       /reader_kinds:\s*\r?\n- weekly\r?\n- monthly/)
     await capture('reader-filters.png')
     console.log(await require('./electron_settings_smoke.cjs')(evaluate, capture))
-    console.log(await require('./electron_messages_smoke.cjs')(evaluate, capture))
+    console.log(await require('./electron_messages_smoke.cjs')(evaluate, capture, http))
     await evaluate("document.querySelector('[data-page=status]').click()")
     await wait(() => evaluate("document.querySelector('#inspector-content .metrics strong')?.textContent !== '—' && !!document.querySelector('#inspector-content .metrics strong')"), '运行状态未显示')
     await capture('status.png')

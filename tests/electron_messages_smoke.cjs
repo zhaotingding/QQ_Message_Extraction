@@ -1,7 +1,7 @@
 // 真实窗口验证消息读取/定位；群发交互使用内存替身，不向服务提交。
 const assert = require('node:assert/strict');
 
-module.exports = async function checkMessages(evaluate, capture) {
+module.exports = async function checkMessages(evaluate, capture, http) {
   const wait = async (condition, label) => {
     for (let i = 0; i < 80; i++) {
       if (await evaluate(condition)) return;
@@ -46,6 +46,63 @@ module.exports = async function checkMessages(evaluate, capture) {
   await evaluate(`document.querySelector('[data-page="messages"]').click(); true`);
   await wait(`document.querySelector('.msgx-view-activity')?.hidden === false`, '消息页未默认显示群活跃度');
   assert.equal(await evaluate(`[...document.querySelectorAll('.msgx-message-tabs button')].some(b=>b.textContent==='消息列表')`), false);
+  // 注入隔离接收服务，经过真实的 9 字下限、入库、只读查询与渲染。
+  const baseTime = Math.trunc(Date.now() / 1000) - 180;
+  const inject = async events => {
+    const response = await fetch('http://127.0.0.1:' + http + '/inject', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(events.map(([id, user, message, group = 90001]) => ({
+        post_type: user === 100001 ? 'message_sent' : 'message', message_type: 'group', self_id: 100001,
+        group_id: group, user_id: user, message_id: id, time: baseTime + id - 920, message,
+        sender: { nickname: user === 100001 ? '我' : '测试群友' },
+      }))),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()).results;
+  };
+  const initial = await inject([
+    [920, 100001, [{type: 'image', data: {}}]],
+    [921, 100002, [{type: 'reply', data: {id: 920}}, {type: 'at', data: {qq: '100001'}},
+      {type: 'text', data: {text: '这是啥软件'}}]],
+    [922, 100001, '自己开发的'],
+    [923, 100002, '普通短句'],
+    [924, 100003, '[CQ:at,qq=all]请全体成员注意这条公告'],
+  ]);
+  assert.deepEqual(initial.map(r => r.ok), [true, true, true, false, true]);
+  assert.equal(initial[1].filtered, true);
+  await click('与我相关');
+  const related = `[...document.querySelectorAll('.msgx-view-related tbody tr[data-key]')]`;
+  const expectRelated = async (key, messages) => {
+    await wait(`document.querySelector('[data-relation="${key}"]')?.getAttribute('aria-pressed') === 'true'
+      && JSON.stringify(${related}.map(r => r.cells[4].textContent)) === JSON.stringify(${JSON.stringify(messages)})`,
+      '关系筛选或排列有误 ' + key);
+  };
+  await expectRelated('all', ['自己开发的', '这是啥软件', '[图片]']);
+  await click('我发出的');
+  await expectRelated('self', ['自己开发的', '[图片]']);
+  await click('回复我的');
+  await expectRelated('reply', ['这是啥软件']);
+  await inject([[925, 100003, '[CQ:reply,id=922]怎么用'], [926, 100002, '[CQ:at,qq=100001]', 90002],
+    [927, 100001, '我来说明']]);
+  // 不手动点刷新，确保自动读取新消息时保留关系。
+  await expectRelated('reply', ['[仅 @]', '怎么用', '这是啥软件']);
+  assert.ok(await evaluate(`${related}.every(r => r.cells[2].textContent === '回复我的'
+    && getComputedStyle(r.cells[2]).whiteSpace === 'nowrap')`));
+  await click('这是啥软件', '.msgx-view-related');
+  await wait(`document.querySelector('#inspector-content')?.textContent.includes('这是啥软件')`, '关联消息详情缺失');
+  assert.ok(await evaluate(`document.querySelector('.msgx-view-related .msgx-selected-row')?.textContent.includes('这是啥软件')`));
+  if (capture) await capture('related-filter.png');
+  for (const [kind, id] of [['group', '90001'], ['sender', '100002']]) {
+    const cell = `document.querySelector('.msgx-view-related [data-identity="${kind}"][data-id="${id}"]')`;
+    await wait(`Boolean(${cell})`, '未找到群或发送者');
+    await evaluate(`${cell}.click(); ${cell}.click(); true`);
+  }
+  await expectRelated('reply', ['这是啥软件']);
+  await click('清除筛选');
+  await expectRelated('reply', ['[仅 @]', '怎么用', '这是啥软件']);
+  await click('全部相关');
+  await expectRelated('all', ['我来说明', '[仅 @]', '怎么用', '自己开发的', '这是啥软件', '[图片]']);
+  console.log('与我相关的短消息、双重关系去重、收发筛选、群与发送者组合及自动刷新通过');
   await click('关键词消息');
   await click('配置关键词');
   await wait(`document.querySelector('dialog[open] textarea')?.getAttribute('aria-label') === '关键词规则，每行一条'`, '规则窗口未打开');

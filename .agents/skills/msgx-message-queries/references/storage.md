@@ -33,6 +33,10 @@
 
 ## 仅排查本人消息缺失时读取
 
+2026-12-22 在 2.0.1 后的开发分支用合成事件复核。先按群和时间对照协议记录与只读库，再检查 `models.py`、`pipeline.py`、`prefs.py` 和 `message_store.py`。提及和引用段不增加正文长度。本人发出、明确 @ 本人或引用同群此前本人消息的短句及空正文关联事件，按过滤状态留存。发言人屏蔽、账号、群范围及类型限制仍生效。额外留存的消息默认不进入摘要、活跃度和其他图片的上传上下文，附图不自动上传。缺失引用原文时仍可据明确 @ 识别。
+
+查询先按关系、群和发送者筛选再取最近记录。`idx_msg_links` 缩小候选，最终仍按账号、同群消息号和时间校验，不能仅凭相同消息号认定回复。只读旧库可以不带此索引，等正常写连接启动时创建。验证见[入库和查询回归](../../../../tests/test_related_messages.py)。
+
 本地支持 `message_sent` 不保证上游会发送本人消息。2026-10-07实际使用的NapCat adapter需要开启 `reportSelfMessage`；当时 `/OB11Config/SetConfig` 的 `config` 参数为JSON字符串，可只修改本项目连接。换账号或adapter后先读回当前配置，不能假定所有版本相同或当前仍开启。
 
 原证据路径为 `data/diagnostics/v0.9.0/napcat-self-report.json`，已归档；大库本人关联证据原路径为 `data/diagnostics/v0.9.1/readonly-query.json`、`data/diagnostics/v0.9.3/verification.json`。这次技能整理没有重新调用上游接口。旧raw可能截断，优先使用已持久化的mentioned_ids；无法确认的关系保持未知。

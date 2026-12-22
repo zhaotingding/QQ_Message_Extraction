@@ -11,7 +11,7 @@ from .config import api_key, load
 from .llm import LLM
 from .media import MediaWorker
 from .models import Msg, parse_onebot_event
-from .prefs import skip_reason
+from .prefs import RELATED_ONLY, skip_reason
 from .store import Store
 from .summarize import Summarizer
 
@@ -177,14 +177,18 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
             self.counters["skipped"] += 1
             return {"ok": False, "reason": f"群 {msg.group_id} 不在监听列表"}
 
-        # 名单中的发言人直接丢弃；普通纯图片过滤仍保留图片供本地 OCR 和手动选择。
-        reason = skip_reason(msg, self.cfg.get("filters") or {})
+        # 短消息可能正是对本人的提问。先核实协议关系，发言人屏蔽和类型过滤仍优先。
+        account = self_id if self_id.isdigit() and self_id != "0" else ""
+        filters = self.cfg.get("filters") or {}
+        related = False
+        if msg.link_only or filters.get("min_text_length"):
+            related = self.store.is_related_message(msg, account)
+        reason = skip_reason(msg, filters, related=related)
         if reason:
             self.counters["filtered"] += 1
-            # 过滤记录默认不进入摘要；保留可下载图片，OCR 不调用模型。
-            if reason in ("纯表情", "纯图片"):
-                row_id = self.store.insert_message(msg, self.group_name(msg.group_id), self_id if self_id.isdigit() and self_id != "0" else "",
-                                                   filtered=True)
+            if reason in ("纯表情", "纯图片", RELATED_ONLY):
+                row_id = self.store.insert_message(msg, self.group_name(msg.group_id), account,
+                                                   filtered=True, local_only=reason == RELATED_ONLY)
                 if row_id is None:
                     self.counters["duplicate"] += 1
                     return {"ok": True, "duplicate": True, "filtered": True}
@@ -192,7 +196,7 @@ class Pipeline(ProtocolSession, BillingCoordinator, SummaryScheduler):
             return {"ok": False, "reason": f"已按过滤规则丢弃: {reason}"}
 
         name = self.group_name(msg.group_id)
-        row_id = self.store.insert_message(msg, name, self_id if self_id.isdigit() and self_id != "0" else "")
+        row_id = self.store.insert_message(msg, name, account)
         if row_id is None:
             self.counters["duplicate"] += 1
             return {"ok": True, "duplicate": True}

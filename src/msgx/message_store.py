@@ -33,6 +33,18 @@ class MessageStore:
         return self.conn.execute("SELECT 1 FROM message_receipts WHERE account=? AND group_id=? AND msg_id=?",
                                  (account, group_id, msg_id)).fetchone() is not None
 
+    def is_related_message(self, msg: Msg, account: str) -> bool:
+        """按接收账号判断本人关联。引用可指向已过滤的图片，但必须是同群此前的本人消息。"""
+        if not account or msg.at_all:
+            return False
+        if msg.sender_id == account or msg.at_me:
+            return True
+        return bool(msg.reply_to) and self.conn.execute(
+            "SELECT 1 FROM messages INDEXED BY idx_msg_reply"
+            " WHERE group_id=? AND msg_id=? AND sender_id=? AND ts<=? LIMIT 1",
+            (msg.group_id, msg.reply_to, account, msg.ts),
+        ).fetchone() is not None
+
     def upsert_group(self, group_id: str, name: str = "", bot_uin: str = "") -> None:
         """登记/更新一个群。``bot_uin`` 是它的属主账号，留空 = 不动已有属主。
 
@@ -221,7 +233,8 @@ class MessageStore:
         mid = len(vals) // 2
         return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) // 2
 
-    def insert_message(self, m: Msg, group_name: str = "", bot_uin: str = "", *, filtered: bool = False) -> int | None:
+    def insert_message(self, m: Msg, group_name: str = "", bot_uin: str = "", *, filtered: bool = False,
+                       local_only: bool = False) -> int | None:
         """返回自增 id；重复消息返回 None。"""
         with self.conn:
             if self.has_receipt(bot_uin, m.group_id, m.msg_id):
@@ -273,8 +286,13 @@ class MessageStore:
             self.conn.execute("INSERT INTO message_receipts VALUES(?,?,?,?)",
                               (bot_uin, m.group_id, m.msg_id, cur.lastrowid))
             for index, url in enumerate(m.image_urls):
-                self.conn.execute("INSERT INTO message_images(message_row,image_index,image_url,include_vision) VALUES(?,?,?,0)",
-                                  (cur.lastrowid, index, str(url)))
+                # 因本人关联额外保留的短图文允许本地 OCR 和手动识别，不自动上传。
+                self.conn.execute(
+                    "INSERT INTO message_images(message_row,image_index,image_url,include_vision,screen_state,screen_reason)"
+                    " VALUES(?,?,?,0,?,?)",
+                    (cur.lastrowid, index, str(url), "blocked" if local_only else "pending",
+                     "关联短消息仅在本地保留" if local_only else ""),
+                )
             # 无条件注册群：群名可能暂时为空（待配置补全），但群必须出现在 groups 表里，
             # 否则摘要调度遍历 group_names() 时看不到这个群。upsert_group 内部已保护空名不覆盖已有名字。
             #
@@ -466,8 +484,32 @@ class MessageStore:
     def recent_messages(self, limit: int = 60, images_only: bool = False, group_id: str = "",
                         account: str = "", related_only: bool = False,
                         keyword_rules: tuple | None = None, offset: int = 0, row_ids=None, sender_id: str = "",
-                        before: tuple[float, int] | None = None, received_by: str = "") -> list:
+                        before: tuple[float, int] | None = None, received_by: str = "",
+                        relation: str = "all") -> list:
         """最近入库的消息（倒序）。带群名与图片处理状态，供界面直接展示。"""
+        if relation not in ("all", "self", "reply"):
+            raise ValueError("未知的本人消息关系")
+        relation_sql, relation_params = "", ()
+        if related_only or relation != "all":
+            if not account:
+                return []
+            # 先限定关系再分页。本人发言直接复用发送者索引，不能覆盖用户选中的其他发送者。
+            if relation == "self":
+                if sender_id and sender_id != account:
+                    return []
+                sender_id = account
+                relation_sql = " AND m.at_all=0"
+            else:
+                # 从稀疏索引取候选行号，外层 relation 再精确核对账号、同群原文与时间。
+                # 只读打开尚未建索引的旧库时同一查询也能工作。
+                include_self = " UNION ALL SELECT id FROM messages WHERE sender_id=?" if relation == "all" else ""
+                relation_sql = (
+                    " AND m.id IN (SELECT id FROM messages WHERE (mentioned_ids<>'[]' OR reply_to<>'')"
+                    " AND (instr(mentioned_ids,?)>0 OR reply_to IN (SELECT msg_id FROM messages WHERE sender_id=?))"
+                    + include_self + ")"
+                    + (" AND relation='reply'" if relation == "reply" else " AND m.at_all=0 AND relation<>''")
+                )
+                relation_params = (json.dumps(account), account) + ((account,) if include_self else ())
         keyword_sql = ""
         if keyword_rules is not None:
             if not keyword_rules:
@@ -507,11 +549,11 @@ class MessageStore:
                 " COALESCE(g.name, '') AS group_name"
                 " FROM messages m LEFT JOIN groups g ON g.id = m.group_id"
                 " WHERE (?=0 OR EXISTS (SELECT 1 FROM message_images i WHERE i.message_row=m.id))"
-                " AND (?=0 OR (relation<>'' AND m.at_all=0))"
-                f" AND {sender_sql}"
+                f"{relation_sql} AND {sender_sql}"
                 + identity_sql + keyword_sql + id_sql + page_sql + receipt_sql + " ORDER BY m.ts DESC, m.id DESC LIMIT ? OFFSET ?",
                 (account, account, account, account, account, int(images_only),
-                 int(related_only), *sender_params, *identities, *id_params, *(before or ()), *((received_by, received_by) if received_by else ()), limit, offset),
+                 *relation_params, *sender_params, *identities, *id_params, *(before or ()),
+                 *((received_by, received_by) if received_by else ()), limit, offset),
             )
         )
         if not rows:

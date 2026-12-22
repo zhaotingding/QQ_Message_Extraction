@@ -55,6 +55,20 @@
 .msgx-vision-row, .msgx-vision-row:hover { background: var(--recognized); }
 .keyword-excerpt mark, .keyword-label, .msgx-detail-view mark { background: transparent; color: var(--keyword-ink); font-weight: 650; }
 .msgx-page-buttons { display: inline-flex; flex-wrap: wrap; gap: 5px; }
+.msgx-related-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-bottom: 10px; }
+.msgx-relation-filter { display: inline-flex; }
+.msgx-relation-filter button { padding: 4px 12px; border-radius: 0; background: var(--panel); white-space: nowrap; }
+.msgx-relation-filter button + button { margin-left: -1px; }
+.msgx-relation-filter button:first-child { border-radius: 5px 0 0 5px; }
+.msgx-relation-filter button:last-child { border-radius: 0 5px 5px 0; }
+.msgx-relation-filter button[aria-pressed="true"] { z-index: 1; background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.msgx-view-related .msgx-table { table-layout: fixed; min-width: 640px; }
+.msgx-view-related th:first-child { width: 138px; }
+.msgx-view-related th:nth-child(2) { width: 21%; }
+.msgx-view-related th:nth-child(3) { width: 6em; }
+.msgx-view-related td:nth-child(3) { white-space: nowrap; }
+.msgx-view-related th:nth-child(4) { width: 17%; }
+.msgx-view-related .keyword-excerpt { display: block; width: 100%; overflow-wrap: anywhere; }
 .msgx-view-keywords .msgx-table { table-layout: fixed; min-width: 650px; }
 .msgx-view-keywords th:nth-child(1) { width: 8.6em; }
 .msgx-view-keywords th:nth-child(3) { width: 16%; }

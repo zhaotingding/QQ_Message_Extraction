@@ -12,7 +12,7 @@ description: 修改或诊断 msgx Electron 的页面导航、消息筛选与定�
 | 当前问题 | 修改与读取入口 |
 |---|---|
 | 窗口、IPC、启动与退出 | `desktop/main.cjs`、`preload.cjs`、`bridge.py`；读[桌面参考](references/desktop.md)“现行 Electron 入口” |
-| 主页消息与关键词定位返回 | 读[首页筛选与详情](references/desktop.md#首页筛选与详情)，核对当前页面、筛选条件和上下文。 |
+| 主页消息、与我相关和关键词定位返回 | 读[首页筛选与详情](references/desktop.md#首页筛选与详情)，核对当前页面、筛选条件和上下文。 |
 | 设置、阅读或消费页面 | 阅读交互查 `desktop/renderer/reader.js` 和 `desktop/reader_api.py`。设置子页落盘见[配置技能](../msgx-config-credentials/SKILL.md)，原币统计见[摘要与记账](../msgx-summary-accounting/SKILL.md)。 |
 | 旧 Tk 控件、坐标或历史故障 | `src/msgx/gui.py`、`ui/`；只读参考中的旧 Tk 部分，不将其当成 Electron 实现 |
 | 安装、升级、EXE 或图标交付 | [Windows 安装与发布](../msgx-windows-release/SKILL.md) |
